@@ -5774,9 +5774,23 @@ def test_declared_detail_band_fonts_and_boxes():
         "wrap lines must keep the declared face")
     assert 'Name="ND_BandBox_0"' in rdl and 'Name="ND_BandBox_1"' in rdl, (
         "the declared solid frames must draw the record + row boxes")
-    vseps = re.findall(r'<Line Name="ND_VSep_\d">.*?<Left>([0-9.]+)in</Left>',
-                       rdl, re.S)
-    assert sorted(vseps) == ["3.31", "5.75"], (
+    # absolute x: a separator drawn on a band box is nested in that box
+    import xml.etree.ElementTree as _ET
+    _ns = "{http://schemas.microsoft.com/sqlserver/reporting/2008/01/reportdefinition}"
+    _root = _ET.fromstring(rdl)
+    vseps = []
+
+    def _walk(el, base):
+        for ch in el:
+            lft = ch.find(_ns + "Left")
+            x = base + (float(lft.text.replace("in", "")) if lft is not None
+                        and ch.get("Name") else 0.0)
+            if ch.tag == _ns + "Line" and (ch.get("Name") or "").startswith(
+                    "ND_VSep_"):
+                vseps.append(round(x, 2))
+            _walk(ch, x if lft is not None and ch.get("Name") else base)
+    _walk(_root, 0.0)
+    assert sorted(vseps) == [3.31, 5.75], (
         "the vertical separator lines must sit at their declared x")
 
     # prove-the-gate: strip the declared styling -> defaults, no chrome

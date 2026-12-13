@@ -168,25 +168,40 @@ def _record_cell(rdl):
     return None
 
 
+def _abs_tops(cell):
+    """{id(item): top in inches within the record} -- an item nested in a
+    box (Rectangle/ReportItems) adds the box's own top."""
+    out = {}
+
+    def walk(el, base):
+        for ch in el:
+            top = ch.find(f"{NS}Top")
+            t = base + (_inches(top.text) if top is not None else 0.0)
+            if ch.get("Name") and top is not None:
+                out[id(ch)] = t
+            walk(ch, t if ch.get("Name") and top is not None else base)
+    walk(cell, 0.0)
+    return out
+
+
 def _positions(cell):
     """{item name: (top, height)} for every positioned item in the record."""
+    tops = _abs_tops(cell)
     out = {}
     for el in cell.iter():
         nm = el.get("Name")
-        if not nm:
+        if not nm or id(el) not in tops:
             continue
-        top = el.find(f"{NS}Top")
-        if top is None:
-            continue
-        out[nm] = (_inches(top.text), _inches(el.findtext(f"{NS}Height")))
+        out[nm] = (tops[id(el)], _inches(el.findtext(f"{NS}Height")))
     return out
 
 
 def _textbox_top_for(cell, literal):
     """Top (inches) of the textbox whose value carries ``literal``."""
+    tops = _abs_tops(cell)
     for tb in cell.iter(f"{NS}Textbox"):
         if literal in (tb.findtext(f".//{NS}Value") or ""):
-            return _inches(tb.findtext(f"{NS}Top"))
+            return tops.get(id(tb))
     return None
 
 

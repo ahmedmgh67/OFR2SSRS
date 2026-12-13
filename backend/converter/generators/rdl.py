@@ -32488,6 +32488,102 @@ def _strip_empty_report_items(root) -> int:
     return removed
 
 
+_NEST_EPS = 0.02  # inches a child may overhang its box (Oracle edge snapping)
+
+
+def _nest_items_into_enclosing_rectangles(root) -> None:
+    """A report item drawn ON a box belongs INSIDE that box.
+
+    Oracle draws a field on top of a rectangle/frame and both just overlap on
+    the canvas. SSRS has no z-order canvas: siblings that overlap are laid
+    out as separate items, so the renderer moves the field out from under
+    the box -- the HTML/Report Builder renderers push it BELOW the
+    rectangle, and a growing box pushes it down on every renderer. Several
+    layout builders bind a box and the fields on it as SIBLINGS.
+
+    This net re-parents every item whose bounds lie wholly within a sibling
+    <Rectangle> into that rectangle's <ReportItems> (the smallest such box,
+    coordinates made relative), recursively, so nested boxes nest too.
+    Declined where nesting would change behaviour: a box with its own
+    <Visibility> (hiding it would hide the child too, unless the child
+    carries the identical rule), and a child that names a sibling via
+    <RepeatWith> (that reference must stay in the same container)."""
+    container_tags = {_q("Rectangle"), _q("Textbox"), _q("Image"),
+                      _q("Line"), _q("Tablix"), _q("Subreport"), _q("Chart")}
+
+    def _box(el):
+        x = _rdl_inches(el, "Left")
+        y = _rdl_inches(el, "Top")
+        w = _rdl_inches(el, "Width")
+        h = _rdl_inches(el, "Height")
+        if w < 0:
+            x, w = x + w, -w
+        if h < 0:
+            y, h = y + h, -h
+        return x, y, w, h
+
+    def _vis_key(el):
+        v = el.find(_q("Visibility"))
+        return None if v is None else ET.tostring(v)
+
+    def _set(el, tag, val):
+        sub = el.find(_q(tag))
+        if sub is not None:
+            sub.text = f"{max(val, 0.0):.4f}in"
+
+    def _process(items_el):
+        kids = [k for k in list(items_el) if k.tag in container_tags]
+        rects = [r for r in kids if r.tag == _q("Rectangle")
+                 and r.find(_q("Top")) is not None
+                 and r.find(_q("Left")) is not None]
+        if rects:
+            boxes = {id(k): _box(k) for k in kids}
+            for k in kids:
+                if k.find(_q("Top")) is None or k.find(_q("Left")) is None:
+                    continue
+                if k.find(_q("RepeatWith")) is not None:
+                    continue
+                kx, ky, kw, kh = boxes[id(k)]
+                best = None
+                for r in rects:
+                    if r is k:
+                        continue
+                    rx, ry, rw, rh = boxes[id(r)]
+                    if rw * rh <= kw * kh and r.tag == k.tag:
+                        continue  # never a box into an equal/smaller box
+                    if not (kx >= rx - _NEST_EPS and ky >= ry - _NEST_EPS
+                            and kx + kw <= rx + rw + _NEST_EPS
+                            and ky + kh <= ry + rh + _NEST_EPS):
+                        continue
+                    rv = _vis_key(r)
+                    if rv is not None and rv != _vis_key(k):
+                        continue
+                    if best is None or rw * rh < best[1]:
+                        best = (r, rw * rh)
+                if best is None:
+                    continue
+                r = best[0]
+                rx, ry, _rw, _rh = boxes[id(r)]
+                inner = r.find(_q("ReportItems"))
+                if inner is None:
+                    inner = ET.SubElement(r, _q("ReportItems"))
+                items_el.remove(k)
+                _set(k, "Left", _rdl_inches(k, "Left") - rx)
+                _set(k, "Top", _rdl_inches(k, "Top") - ry)
+                inner.append(k)
+        for r in list(items_el):
+            if r.tag == _q("Rectangle"):
+                inner = r.find(_q("ReportItems"))
+                if inner is not None:
+                    _process(inner)
+
+    for items_el in list(root.iter(_q("ReportItems"))):
+        par = items_el
+        # only start from TOP containers (body / page header / footer /
+        # cell contents); nested ones are reached through _process.
+        _process(items_el)
+
+
 def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
     """Return a complete RDL XML document as a string."""
     target_db = (target_db or "oracle").lower()
@@ -32678,6 +32774,7 @@ def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
     # A conditionally-hidden top-level block COLLAPSES instead of reserving
     # its box, so its suppressed world does not print empty sheets.
     _collapse_conditional_body_blocks(root)
+    _nest_items_into_enclosing_rectangles(root)
     # Datasets nothing references would still execute their SQL on every
     # render — prune them (after every net, so late-added refs are respected).
     _prune_dead_datasets(root)

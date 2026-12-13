@@ -16472,6 +16472,13 @@ def _build_grouped_tabular_subtotal_tablix(report, main):
 
     def _value_expr(src):
         u = (src or "").upper()
+        if u in detail_items and _is_wired_formula(report, u):
+            # a formula also wired as a SQL column: its VB form computes
+            # in this band when it compiles; the column is the fallback
+            _fx = (_formula_expr_for_column(report, main, src)
+                   or _formula_expr_group_scoped(report, main, src))
+            if _fx:
+                return _fx
         if u in detail_items:
             return f'=First(Fields!{_safe(src)}.Value)'
         ds = src2ds.get(u)
@@ -24279,6 +24286,12 @@ def _detect_multi_section(report: ParsedReport):
     return sections
 
 
+def _is_wired_formula(report, name_upper) -> bool:
+    return any((getattr(f, "name", "") or "").upper() == name_upper
+               and getattr(f, "wired_as_column", False)
+               for f in (getattr(report, "formulas", None) or []))
+
+
 def _formula_expr_for_column(report, query, col):
     """If ``col`` names a report FORMULA (CF_/CP_/CS_ ...) rather than a real
     column of ``query``, compile its PL/SQL body into an inline VB expression
@@ -24294,6 +24307,11 @@ def _formula_expr_for_column(report, query, col):
     qcols = {(it.name or "").upper(): it.name
              for it in (getattr(query, "items", None) or []) if it.name}
     cu = (col or "").upper()
+    # A formula the converter ALSO wired as a SQL column of this query is
+    # still compiled to VB first when it can be -- the column is the
+    # fallback, not a reason to stop.
+    if cu and cu in qcols and _is_wired_formula(report, cu):
+        qcols = {k: v for k, v in qcols.items() if k != cu}
     if not cu or cu in qcols:
         return None
     f = next((ff for ff in (getattr(report, "formulas", None) or [])
@@ -24371,6 +24389,11 @@ def _formula_expr_group_scoped(report, query, col):
     qcols = {(it.name or "").upper(): it.name
              for it in (getattr(query, "items", None) or []) if it.name}
     cu = (col or "").upper()
+    # A formula the converter ALSO wired as a SQL column of this query is
+    # still compiled to VB first when it can be -- the column is the
+    # fallback, not a reason to stop.
+    if cu and cu in qcols and _is_wired_formula(report, cu):
+        qcols = {k: v for k, v in qcols.items() if k != cu}
     if not cu or cu in qcols:
         return None
     f = next((ff for ff in (getattr(report, "formulas", None) or [])

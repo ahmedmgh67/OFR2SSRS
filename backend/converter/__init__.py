@@ -301,6 +301,98 @@ def _child_summary_sql(parsed: ParsedReport, owner) -> Dict[str, str]:
     return out
 
 
+def _formula_print_group(parsed: ParsedReport, name: str) -> str:
+    """Upper-cased group of the innermost repeating frame a layout field
+    bound to ``name`` prints in ("" at report level / not printed)."""
+    want = (name or "").upper()
+    hit = [None]
+
+    def walk(node, grp):
+        if hit[0] is not None:
+            return
+        if "repeating" in (getattr(node, "kind", "") or "").lower():
+            grp = (getattr(node, "source_query", "") or "").upper() or grp
+        for f in (getattr(node, "fields", None) or []):
+            if (getattr(f, "source", "") or "").upper() == want:
+                hit[0] = grp
+                return
+        for c in (getattr(node, "children", None) or []):
+            walk(c, grp)
+    for s in (parsed.layout or []):
+        walk(s, "")
+    return hit[0] or ""
+
+
+def _same_query_summary_sql(parsed: ParsedReport, q, print_group: str
+                            ) -> Dict[str, str]:
+    """``{SUMMARY_UPPER: sql}`` for every Oracle <summary> over a column of
+    ``q`` itself, as an analytic over ``q``'s current row ``O``.
+
+    Oracle's value for a summary reset at group G is the total over G's
+    instance -- every row sharing G's (and its ancestor groups') break
+    columns -- so ``AGG(O.c) OVER (PARTITION BY <those columns>)``. Printed
+    in a group BELOW G (a detail row), Oracle prints the RUNNING value up to
+    that row instead: the same window ordered by the query's own row order,
+    ``ORDER BY ROWNUM ROWS UNBOUNDED PRECEDING``. A report-level summary
+    partitions by nothing."""
+    tree = {}  # GROUP_UPPER -> (items, parent_upper)
+
+    def walk(g, parent):
+        tree[(g.name or "").upper()] = (
+            [it.name for it in (g.items or []) if it.name], parent)
+        for c in (g.children or []):
+            walk(c, (g.name or "").upper())
+    groups = list(getattr(q, "groups", None) or [])
+    if len(groups) > 1 and not any(g.children for g in groups):
+        # Oracle nests one query's groups in declared order (the first is
+        # the outermost break); a flat list carries that chain implicitly.
+        for i, g in enumerate(groups):
+            tree[(g.name or "").upper()] = (
+                [it.name for it in (g.items or []) if it.name],
+                (groups[i - 1].name or "").upper() if i else "")
+    else:
+        for g in groups:
+            walk(g, "")
+    if not tree:
+        for gn in (q.group_names or []):
+            tree[gn.upper()] = ([it.name for it in (q.items or []) if it.name], "")
+    cols = {(it.name or "").upper(): it.name for it in (q.items or []) if it.name}
+
+    def chain(gu):
+        out = []
+        while gu and gu in tree:
+            out.append(gu)
+            gu = tree[gu][1]
+        return out
+
+    pg_chain = chain((print_group or "").upper())
+    out: Dict[str, str] = {}
+    for f in (parsed.formulas or []):
+        fn = _SQL_AGG.get((getattr(f, "agg_function", "") or "").lower())
+        src = (getattr(f, "agg_source", "") or "").strip()
+        scope = (getattr(f, "agg_scope", "") or "").strip().upper()
+        if not fn or src.upper() not in cols:
+            continue
+        if scope == "REPORT" or not scope:
+            part_groups = []
+        elif scope in tree:
+            part_groups = chain(scope)
+        else:
+            continue
+        part = [c for g in reversed(part_groups) for c in tree[g][0]]
+        # printed in a group strictly below the reset group -> running value
+        running = bool(pg_chain) and (
+            (scope in pg_chain[1:]) if scope in tree else True)
+        over = []
+        if part:
+            over.append("PARTITION BY " + ", ".join(f"O.{c}" for c in part))
+        if running:
+            over.append("ORDER BY ROWNUM ROWS UNBOUNDED PRECEDING")
+        out[f.name.upper()] = (f"{fn}(O.{cols[src.upper()]}) OVER ("
+                               + " ".join(over) + ")")
+    return out
+
+
 def _formula_vb_computable(f, formulas, known=None) -> bool:
     """True when a formula (or a placeholder another formula fills) reduces
     to a pure VB expression -- no database access, no unknown calls. Those
@@ -364,7 +456,7 @@ def _wire_lookup_formulas(parsed: ParsedReport) -> None:
     # per owner query: its linked-child summaries as correlated SQL
     child_sums = {id(q): _child_summary_sql(parsed, q)
                   for q in (parsed.queries or [])}
-    byq: Dict[int, Any] = {}
+    cands = []
     for f in formulas:
         name = (f.name or "").strip()
         if not name or getattr(f, "agg_function", "") or \
@@ -386,33 +478,75 @@ def _wire_lookup_formulas(parsed: ParsedReport) -> None:
                     return r
             return None
 
-        param_only = _sql([])
-        if param_only:
-            f.sql_expr = param_only["sql"]
-            continue
-        if _formula_vb_computable(f, formulas, known):
-            continue
-        for q in (parsed.queries or []):
-            cols = [it.name for it in (q.items or []) if it.name]
-            r = _sql(cols, rb=child_sums.get(id(q)))
-            if r and r["row_dependent"]:
-                byq.setdefault(id(q), (q, []))[1].append((f, r["sql"]))
+        cands.append((f, _sql, _formula_print_group(parsed, name)))
+
+    # Parameter-only formulas first (one value per report -> real SQL in
+    # DS_REPORT_FORMULAS), to a fixpoint so one can read another
+    # (country_desc reads the site_country placeholder).
+    const: Dict[str, str] = {}
+    for _pass in range(8):
+        progress = False
+        for item in list(cands):
+            f, _sql, _pg = item
+            r = _sql([], rb=dict(const))
+            if r and not r["row_dependent"]:
+                f.sql_expr = r["sql"]
+                const[f.name.upper()] = r["sql"]
+                cands.remove(item)
+                progress = True
+        if not progress:
+            break
+    cands = [c for c in cands if not _formula_vb_computable(c[0], formulas, known)]
+
+    # Wire to a fixpoint: a formula that reads ANOTHER wired formula (a
+    # "_txt" formatter over a computed total) wires once that one has, one
+    # wrapper level further out so it can read it as O.<name>.
+    wired: Dict[int, Dict[str, int]] = {}
+    byq: Dict[int, Any] = {}
+    for _pass in range(8):
+        progress = False
+        for item in list(cands):
+            f, _sql, pgrp = item
+            for q in (parsed.queries or []):
+                cols = [it.name for it in (q.items or []) if it.name]
+                lv = wired.get(id(q), {})
+                rb = dict(child_sums.get(id(q)) or {})
+                rb.update(_same_query_summary_sql(parsed, q, pgrp))
+                for nm_u, (nm, _l) in lv.items():
+                    rb[nm_u] = f"O.{nm}"
+                r = _sql(cols, rb=rb)
+                if not (r and r["row_dependent"]):
+                    continue
+                deps = [l for nm_u, (nm, l) in lv.items()
+                        if _re.search(rf"(?i)\bO\.{_re.escape(nm)}\b",
+                                      r["sql"])]
+                level = 1 + max(deps, default=0)
+                safe = _re.sub(r"[^A-Za-z0-9_]", "_", f.name)
+                wired.setdefault(id(q), {})[f.name.upper()] = (safe, level)
+                byq.setdefault(id(q), (q, []))[1].append((f, r["sql"], level))
+                cands.remove(item)
+                progress = True
                 break
-    for q, pairs in byq.values():
-        sels = ",\n  ".join(
-            f"{s} AS {_re.sub(r'[^A-Za-z0-9_]', '_', f.name)}"
-            for f, s in pairs)
-        q.sql = ("SELECT O.*,\n  " + sels + "\nFROM (\n"
-                 + (q.sql or "").rstrip().rstrip(";") + "\n) O")
-        for f, _s in pairs:
+        if not progress:
+            break
+    for q, triples in byq.values():
+        sql = (q.sql or "").rstrip().rstrip(";")
+        for level in range(1, max(t[2] for t in triples) + 1):
+            sels = ",\n  ".join(
+                f"{s} AS {_re.sub(r'[^A-Za-z0-9_]', '_', f.name)}"
+                for f, s, l in triples if l == level)
+            if sels:
+                sql = "SELECT O.*,\n  " + sels + "\nFROM (\n" + sql + "\n) O"
+        q.sql = sql
+        for f, _s, _l in triples:
             q.items.append(_DI(name=f.name,
                                datatype=getattr(f, "return_type", "")
                                or "vchar2"))
             f.wired_as_column = True
         q.add_warning(
-            f"{len(pairs)} formula(s) that read the database translated to "
-            f"correlated SQL columns of this query: "
-            + ", ".join(f.name for f, _s in pairs) + ".")
+            f"{len(triples)} formula(s) VB cannot compute translated to SQL "
+            f"columns of this query: "
+            + ", ".join(f.name for f, _s, _l in triples) + ".")
 
 
 def convert(xml_bytes: bytes, target_db: str = "oracle",

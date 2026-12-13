@@ -1694,7 +1694,8 @@ def _finish_sql(expr, locals_, outer_cols, param_names, outer_alias,
         if nm.upper() in pnames:
             return ":" + pnames[nm.upper()]
         if nm.upper() in rb:
-            row_dep[0] = True
+            if re.search(rf"\b{re.escape(outer_alias)}\.", rb[nm.upper()]):
+                row_dep[0] = True
             return "(" + rb[nm.upper()] + ")"
         bad.append(nm)
         return mm.group(0)

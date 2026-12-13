@@ -13,12 +13,16 @@ from __future__ import annotations
 
 import re
 
+from pathlib import Path
+
 from converter import convert
 from converter.translators.plsql_formula import (
     formula_to_sql,
     placeholder_to_sql,
     translate_formula_to_vb,
 )
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
 
 
 # ---------------------------------------------------------------------------
@@ -318,3 +322,31 @@ def test_bind_correlated_child_declines():
 def test_non_equality_link_declines():
     rdl = _convert(_linked_report(link_cond="lt"))
     assert "AS CF_TOT" not in _dataset(rdl, "Q_TOP")
+
+
+# ---------------------------------------------------------------------------
+# a formula over subtotals of its OWN query's break groups
+# ---------------------------------------------------------------------------
+def test_own_query_group_subtotals_become_analytics():
+    rdl = convert((ROOT_DIR / "XXXARCSOA.xml").read_bytes())["rdl_xml"]
+    main = re.sub(r"\s+", " ", _dataset(rdl, "Q_MAIN"))
+    # printed in its reset group -> the group's full total, partitioned by
+    # the reset group AND its outer groups
+    m = re.search(r"SUM\(O\.Inv_amt_orig\) OVER \(PARTITION BY ([^)]*)\)\),"
+                  r"'9999999999990\.00'\)\) END\)\) AS sum_inv_amt_orig_txt",
+                  main)
+    assert m and "O.Customer_Name" in m.group(1) \
+        and "O.Currency_Code1" in m.group(1) and "ROWNUM" not in m.group(1)
+    # printed in the detail rows below its reset group -> running total
+    run = re.search(r"AS sum_inv_amt_orig_txt,(.*?)AS cum_amount_txt", main)
+    assert run and "ORDER BY ROWNUM ROWS UNBOUNDED PRECEDING" in run.group(1)
+    vals = _values(rdl)
+    for col in ("sum_inv_amt_orig_txt", "cum_amount_txt", "total_due_txt"):
+        assert f"=Fields!{col}.Value" in vals, col
+
+
+def test_parameter_only_formula_reads_another_parameter_only_formula():
+    rdl = convert((ROOT_DIR / "XXXARCSOA.xml").read_bytes())["rdl_xml"]
+    ds = re.sub(r"\s+", " ", _dataset(rdl, "DS_REPORT_FORMULAS"))
+    assert "NULL AS country_desc" not in ds
+    assert re.search(r"FROM PA_COUNTRY_V .*AS country_desc", ds)

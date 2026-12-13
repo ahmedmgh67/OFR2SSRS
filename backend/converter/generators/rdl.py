@@ -39,7 +39,8 @@ from converter.preview.html_mockup import (
 )
 from converter.translators.plsql_formula import (
     translate_formula_to_vb, translate_expr as _translate_oracle_expr,
-    extract_placeholder_assignments as _extract_cp_assignments)
+    extract_placeholder_assignments as _extract_cp_assignments,
+    placeholder_oracle_expr as _placeholder_oracle_expr)
 from converter.parsers.oracle_colors import (
     DEVICE_HAIRLINE_COLOR as _HAIRLINE_INK,
     DEFAULT_TEXT_COLOR as _BODY_INK,
@@ -3795,6 +3796,19 @@ def _build_formula_dataset(report: ParsedReport,
         expr = _try_simple_formula_expression(body) if body else None
         if expr is not None and not _stub_expr_safe(expr):
             expr = None
+        # PL/SQL that reads only parameters + the database, translated to
+        # SQL at convert time (lookups -> scalar subqueries, DB function
+        # calls as-is). Oracle SQL, so only on the Oracle target.
+        sql_expr = (getattr(f, "sql_expr", "") or "").strip() if f else ""
+        if sql_expr and expr is None and target_db != "sqlserver":
+            select_items.append(f"{sql_expr} AS {col_safe}")
+            manifest_lines.append(
+                f"   * {col_safe}: AUTO-TRANSLATED from its PL/SQL "
+                f"(database lookup / function call -> SQL). No manual work "
+                f"needed."
+            )
+            auto_translated += 1
+            continue
         if expr is not None:
             select_items.append(f"{expr} AS {col_safe}")
             manifest_lines.append(
@@ -7203,6 +7217,25 @@ def _build_token_resolver(report: ParsedReport):
                 cp_exprs.setdefault(_k, _v)
         except Exception:  # noqa: BLE001
             pass
+    # Any DECLARED placeholder (an empty-body <placeholder>, whatever its
+    # name -- not only CP_*) a formula fills with ``:X := expr`` at top
+    # level: recover its value with that formula's locals resolved.
+    _bodied = [_f for _f in (getattr(report, "formulas", None) or [])
+               if (getattr(_f, "plsql_body", "") or "").strip()
+               and not getattr(_f, "agg_function", "")]
+    for _ph in (getattr(report, "formulas", None) or []):
+        _pu = (getattr(_ph, "name", "") or "").upper()
+        if not _pu or _pu in cp_exprs or \
+                (getattr(_ph, "plsql_body", "") or "").strip():
+            continue
+        for _f in _bodied:
+            try:
+                _ex = _placeholder_oracle_expr(_f.plsql_body, _ph.name)
+            except Exception:  # noqa: BLE001
+                _ex = None
+            if _ex:
+                cp_exprs[_pu] = _ex
+                break
 
     # Layout FIELD objects by name -> source. An expression (often a formula /
     # letter body) may reference a DISPLAY field by its layout NAME (e.g.
@@ -8785,6 +8818,32 @@ def _repair_dangling_field_refs(root, report) -> None:
             cur = parent.get(cur)
         return ""
 
+    # A FORMULA bound verbatim by a secondary builder (a repeating-frame
+    # cell carrying ``Fields!CF_X.Value``) compiles to its VB expression
+    # over the scope dataset's own columns -- computed in place, instead of
+    # being re-pointed at the formula dataset's NULL stub.
+    _q_by_ds = {_safe(q.name): q
+                for q in (getattr(report, "queries", None) or [])
+                if getattr(q, "name", "")}
+    _formula_names = {(getattr(f, "name", "") or "").upper()
+                      for f in (getattr(report, "formulas", None) or [])
+                      if not getattr(f, "agg_function", "")}
+
+    def _inline_formula(nm, scope_ds, scope_fields):
+        fq = _q_by_ds.get(scope_ds)
+        if fq is None or nm.upper() not in _formula_names:
+            return None
+        try:
+            fx = _formula_expr_for_column(report, fq, nm)
+        except Exception:  # noqa: BLE001
+            return None
+        if not fx or "DS_REPORT_FORMULAS" in fx:
+            return None
+        body = fx[1:].strip() if fx.startswith("=") else fx
+        if any(r not in scope_fields for r in ref_re.findall(body)):
+            return None
+        return "(" + body + ")"
+
     ref_re = re.compile(r"Fields!([A-Za-z_][A-Za-z0-9_]*)\.Value")
     _CALL_RE = re.compile(
         r"\b(First|Last|Sum|Avg|Min|Max|Count|CountDistinct|CountRows|"
@@ -8842,6 +8901,9 @@ def _repair_dangling_field_refs(root, report) -> None:
                 return summary_expr[up]
             if up in _ORACLE_PAGE_BUILTINS:
                 return "Nothing"
+            _ix = _inline_formula(nm, scope_ds, scope_fields)
+            if _ix:
+                return _ix
             for d, fs in ds_fields.items():
                 hit = next((f for f in fs if f.upper() == up), None)
                 if hit:

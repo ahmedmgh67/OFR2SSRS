@@ -210,6 +210,211 @@ def _classify_source_artifact(parsed) -> Optional[Dict[str, str]]:
     return None
 
 
+_SQL_AGG = {"sum": "SUM", "count": "COUNT", "avg": "AVG", "average": "AVG",
+            "min": "MIN", "minimum": "MIN", "max": "MAX", "maximum": "MAX"}
+
+
+def _child_summary_sql(parsed: ParsedReport, owner) -> Dict[str, str]:
+    """``{SUMMARY_UPPER: sql}`` for every Oracle <summary> that resets at
+    ``owner``'s group but totals a column of a query LINKED BELOW it
+    (``<link parentGroup=.. childQuery=.. parentColumn=.. childColumn=..>``,
+    possibly through intermediate queries).
+
+    Oracle evaluates such a summary once per owner-group instance over the
+    detail rows its links reach. The same rows are reached in SQL by joining
+    the link chain and correlating its top to the owner row ``O``::
+
+        (SELECT SUM(T2.c) FROM (<child1>) T1, (<child2>) T2
+          WHERE T1.k1 = O.p1 AND T2.k2 = T1.p2 ...)
+
+    A join (not EXISTS) keeps Oracle's per-parent-row duplication. Only
+    exact ``eq`` column links between single-group queries translate: a
+    child query that correlates through a bind of a parent column, a
+    non-equality link, or a break-grouped query in the chain cannot be
+    reproduced row-for-row and is declined.
+    """
+    import re as _re
+    queries = list(parsed.queries or [])
+    params = {(p.name or "").upper() for p in (parsed.parameters or [])}
+    group_owner = {}
+    for q in queries:
+        for gn in (q.group_names or []):
+            group_owner[gn.upper()] = q
+    col_owner = {}
+    for q in queries:
+        for it in (q.items or []):
+            if it.name:
+                col_owner.setdefault(it.name.upper(), (q, it.name))
+    owner_groups = {g.upper() for g in (owner.group_names or [])}
+    if len(owner_groups) != 1:
+        return {}
+
+    def _chain(q):
+        """[top child .. q] linked below ``owner``, or None."""
+        chain = [q]
+        for _ in range(8):
+            cur = chain[0]
+            pg = (cur.parent_group or "").upper()
+            if not pg or (cur.link_condition or "eq").lower() != "eq" \
+                    or not cur.link_pairs or len(cur.group_names or []) != 1:
+                return None
+            par = group_owner.get(pg)
+            if par is None:
+                return None
+            if par is owner:
+                return chain
+            chain.insert(0, par)
+        return None
+
+    out: Dict[str, str] = {}
+    for f in (parsed.formulas or []):
+        fn = _SQL_AGG.get((getattr(f, "agg_function", "") or "").lower())
+        src = (getattr(f, "agg_source", "") or "").strip()
+        scope = (getattr(f, "agg_scope", "") or "").strip().upper()
+        if not fn or not src or scope not in owner_groups:
+            continue
+        hit = col_owner.get(src.upper())
+        if hit is None or hit[0] is owner:
+            continue
+        chain = _chain(hit[0])
+        if not chain:
+            continue
+        froms, conds, ok = [], [], True
+        for k, cq in enumerate(chain, start=1):
+            sql = (cq.sql or "").strip().rstrip(";").strip()
+            live = _re.sub(r"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/", " ", sql,
+                           flags=_re.S)
+            if not sql or any(b.upper() not in params for b in
+                              _re.findall(r"(?<![\w:]):([A-Za-z_]\w*)", live)):
+                ok = False
+                break
+            froms.append(f"({sql}) T{k}")
+            par_alias = "O" if k == 1 else f"T{k - 1}"
+            for pcol, ccol in cq.link_pairs:
+                conds.append(f"T{k}.{ccol} = {par_alias}.{pcol}")
+        if not ok:
+            continue
+        out[f.name.upper()] = (
+            f"SELECT {fn}(T{len(chain)}.{hit[1]})\n   FROM "
+            + ",\n        ".join(froms)
+            + "\n  WHERE " + "\n    AND ".join(conds))
+    return out
+
+
+def _formula_vb_computable(f, formulas, known=None) -> bool:
+    """True when a formula (or a placeholder another formula fills) reduces
+    to a pure VB expression -- no database access, no unknown calls. Those
+    stay VB textbox expressions (the generator compiles them in place);
+    only what VB cannot compute is pushed into SQL.
+
+    ``known``: the names a VB expression can actually reference (parameters
+    + query columns). A reference to anything else -- another formula, a
+    summary -- is not counted as VB-computable here, so a SQL translation
+    is tried; the generator still compiles VB first wherever it can."""
+    from .translators.plsql_formula import (
+        translate_formula_to_vb, placeholder_oracle_expr, translate_expr)
+
+    def _strict(nm):
+        if known is not None and nm.upper() not in known:
+            raise ValueError(nm)
+        return f"Fields!{nm}.Value"
+
+    body = getattr(f, "plsql_body", "") or ""
+    if body:
+        return bool(translate_formula_to_vb(body, _strict).get("ok"))
+    for g in formulas:
+        gb = getattr(g, "plsql_body", "") or ""
+        if not gb or getattr(g, "agg_function", ""):
+            continue
+        ex = placeholder_oracle_expr(gb, f.name)
+        if ex and translate_expr(ex, _strict).get("ok"):
+            return True
+    return False
+
+
+def _wire_lookup_formulas(parsed: ParsedReport) -> None:
+    """FORMULAS VB CANNOT COMPUTE -> SQL.
+
+    A formula that reads the database (``SELECT .. INTO v FROM t WHERE ..``)
+    or calls a database function (``F_Direccion(:p_x)``) has no VB
+    equivalent. Its PL/SQL is translated to one Oracle scalar expression
+    (``formula_to_sql`` / ``placeholder_to_sql``) and placed where it runs:
+
+    * it reads columns of a query's current row -> a correlated column of
+      THAT query (``SELECT O.*, (<expr>) AS CF_X FROM (<orig>) O``), so the
+      textbox binds ``Fields!CF_X.Value`` in its own region;
+    * it reads only report parameters -> one value per report, carried as
+      real SQL in the single-row DS_REPORT_FORMULAS dataset
+      (``FormulaColumn.sql_expr``) instead of a NULL stub.
+
+    Pure-computation formulas are left alone: the generator compiles them to
+    VB in the textbox. Anything that does not translate keeps the NULL stub.
+    """
+    import re as _re
+    from .translators.plsql_formula import formula_to_sql, placeholder_to_sql
+    from .models import DataItem as _DI
+    formulas = list(parsed.formulas or [])
+    pn = [p.name for p in (parsed.parameters or []) if p.name]
+    bodied = [g for g in formulas
+              if (getattr(g, "plsql_body", "") or "").strip()
+              and not getattr(g, "agg_function", "")]
+    have_cols = {(it.name or "").upper()
+                 for q in (parsed.queries or []) for it in (q.items or [])}
+    known = have_cols | {p.upper() for p in pn}
+    # per owner query: its linked-child summaries as correlated SQL
+    child_sums = {id(q): _child_summary_sql(parsed, q)
+                  for q in (parsed.queries or [])}
+    byq: Dict[int, Any] = {}
+    for f in formulas:
+        name = (f.name or "").strip()
+        if not name or getattr(f, "agg_function", "") or \
+                getattr(f, "wired_as_column", False) or \
+                name.upper() in have_cols:
+            continue
+        body = getattr(f, "plsql_body", "") or ""
+        if body and not body.lstrip()[:12].upper().startswith(
+                ("FUNCTION", "PROCEDURE", "BEGIN", "DECLARE")):
+            continue  # not PL/SQL at all (stray query text in the slot)
+
+        def _sql(cols, _f=f, _body=body, rb=None):
+            if _body:
+                return formula_to_sql(_body, cols, pn, row_binds=rb)
+            for g in bodied:
+                r = placeholder_to_sql(g.plsql_body, _f.name, cols, pn,
+                                       row_binds=rb)
+                if r:
+                    return r
+            return None
+
+        param_only = _sql([])
+        if param_only:
+            f.sql_expr = param_only["sql"]
+            continue
+        if _formula_vb_computable(f, formulas, known):
+            continue
+        for q in (parsed.queries or []):
+            cols = [it.name for it in (q.items or []) if it.name]
+            r = _sql(cols, rb=child_sums.get(id(q)))
+            if r and r["row_dependent"]:
+                byq.setdefault(id(q), (q, []))[1].append((f, r["sql"]))
+                break
+    for q, pairs in byq.values():
+        sels = ",\n  ".join(
+            f"{s} AS {_re.sub(r'[^A-Za-z0-9_]', '_', f.name)}"
+            for f, s in pairs)
+        q.sql = ("SELECT O.*,\n  " + sels + "\nFROM (\n"
+                 + (q.sql or "").rstrip().rstrip(";") + "\n) O")
+        for f, _s in pairs:
+            q.items.append(_DI(name=f.name,
+                               datatype=getattr(f, "return_type", "")
+                               or "vchar2"))
+            f.wired_as_column = True
+        q.add_warning(
+            f"{len(pairs)} formula(s) that read the database translated to "
+            f"correlated SQL columns of this query: "
+            + ", ".join(f.name for f, _s in pairs) + ".")
+
+
 def convert(xml_bytes: bytes, target_db: str = "oracle",
             images: Optional[Dict[str, Any]] = None,
             extra_param_names: Optional[Iterable[str]] = None,
@@ -296,6 +501,12 @@ def convert(xml_bytes: bytes, target_db: str = "oracle",
                 f"KEEP DENSE_RANK FIRST).")
     except Exception:  # noqa: BLE001 -- cursor wiring must never sink convert
         pass
+
+    if target_db == "oracle":
+        try:
+            _wire_lookup_formulas(parsed)
+        except Exception:  # noqa: BLE001 -- formula wiring must never sink convert
+            pass
 
     # Drill-through TARGET parameters the caller (e.g. a parent report linking
     # to this one as a sub-report) forwards. Declare each as a HIDDEN parameter

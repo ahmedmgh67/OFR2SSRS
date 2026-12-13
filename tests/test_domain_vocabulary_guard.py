@@ -251,6 +251,10 @@ _allow("backend/converter/translators/plsql_formula.py",
        ("CURSOR", "TYPE", "PRAGMA", "SUBTYPE", "FUNCTION", "PROCEDURE"),
        "PL/SQL declaration-section keywords (not local variables) - fixed by "
        "the PL/SQL language.")
+_allow("backend/converter/__init__.py",
+       ("FUNCTION", "PROCEDURE", "BEGIN", "DECLARE"),
+       "PL/SQL program-unit opening keywords (is this body PL/SQL at all?) - "
+       "fixed by the PL/SQL language.")
 _allow(_SUB,
        ("END", "NULL", "FROM", "DESC", "ASC", "DISTINCT"),
        "SQL keywords - fixed by the SQL language.")

@@ -179,6 +179,10 @@ class FormulaColumn:
     notes: List[str] = field(default_factory=list)
     agg_function: str = ""          # summary function: count|sum|avg|min|max
     agg_source: str = ""            # the data column being aggregated
+    sql_expr: str = ""              # Oracle SQL scalar expression the formula's
+    #                                 PL/SQL translates to when it reads only
+    #                                 parameters + the database (no VB form):
+    #                                 carried by DS_REPORT_FORMULAS.
     agg_scope: str = ""             # Oracle reset/compute scope: "report" (grand
     #                                 total) or a group name (subtotal). Drives
     #                                 WHERE the total renders (report footer vs a

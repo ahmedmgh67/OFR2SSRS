@@ -35,13 +35,16 @@ from converter.generators import rdl as R
 from converter.parsers.oracle_xml import parse_oracle_xml
 
 
+# Opaque = computable neither as VB nor as SQL: the value lives in package
+# STATE a procedure call loads (a bare DB function call would translate to a
+# SQL column of the owning query).
 _OPAQUE_NUM = (
     "FUNCTION {name} RETURN NUMBER IS BEGIN "
-    "RETURN(Pkg_Ext.F_Tot(piKey => :MKEY)); END;"
+    "Pkg_Ext.P_Load(piKey => :MKEY); RETURN(Pkg_Ext.g_tot); END;"
 )
 _OPAQUE_CHR = (
     "FUNCTION {name} RETURN VARCHAR2 IS BEGIN "
-    "RETURN(Pkg_Ext.F_Lbl(piKey => :MKEY)); END;"
+    "Pkg_Ext.P_Load(piKey => :MKEY); RETURN(Pkg_Ext.g_lbl); END;"
 )
 
 

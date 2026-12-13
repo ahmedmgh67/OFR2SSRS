@@ -1547,6 +1547,11 @@ def _pick_main_query(report: ParsedReport) -> Optional[DataQuery]:
     that carries its OWN nested group chain is genuinely the data-rich query, so
     it is kept (don't regress reports whose detail query is the real subject).
     """
+    # A region emitted over ANOTHER dataset (see _emit_after_regions) scopes
+    # its field references to that dataset while it is being built.
+    _ov = getattr(report, "_scope_query_override", None)
+    if _ov is not None:
+        return _ov
     queries = report.queries or []
     if not queries:
         return None
@@ -22750,6 +22755,263 @@ def _wrap_conditional_bands(cell_rect, ds_name: str) -> int:
     return wrapped
 
 
+def _query_linked_under(q, main, group_owner) -> bool:
+    """True when ``q`` is ``main`` or a <link> descendant of it."""
+    seen = set()
+    cur = q
+    while cur is not None and id(cur) not in seen:
+        if cur is main:
+            return True
+        seen.add(id(cur))
+        pg = (getattr(cur, "parent_group", "") or "").upper()
+        cur = group_owner.get(pg) if pg else None
+    return False
+
+
+def _split_once_after_content(report, main, frame_children):
+    """Content a per-record frame prints ONCE, after all the records.
+
+    Oracle's enclosing frame can hold the record repeating frame AND, below
+    it, other content: lists over queries the record does not link to (an
+    "off-balance operations" list after the credit lines), and totals
+    frames. That frame prints once -- every record, then everything below
+    the records. Treating the whole frame as the record repeated those
+    lists inside every record, out of their dataset's scope (every value
+    printed blank).
+
+    Returns ``(frame_children, after)``: the record frames with that
+    content cut off, and ``after`` = ``[(frame_copy, regions)]`` where each
+    region is ``("list", group, query)`` or ``("static", group)`` in
+    declared order. Only fires when the cut content includes a repeating
+    frame over a query NOT linked under the record's query, so letters and
+    certificates (whose trailing blocks belong to the record) are untouched.
+    """
+    import copy as _copy
+    group_owner = {}
+    for q in (getattr(report, "queries", None) or []):
+        for gn in (getattr(q, "group_names", None) or []):
+            group_owner[gn.upper()] = q
+    main_groups = {g.upper() for g in (getattr(main, "group_names", None) or [])}
+
+    def _rep_frames(node):
+        out = []
+        if "repeating" in (getattr(node, "kind", "") or "").lower():
+            out.append(node)
+        for c in (getattr(node, "children", None) or []):
+            out.extend(_rep_frames(c))
+        return out
+
+    new_children, after = [], []
+    for fr in frame_children:
+        kids = list(getattr(fr, "children", None) or [])
+        rec = next((c for c in kids
+                    if "repeating" in (getattr(c, "kind", "") or "").lower()
+                    and (getattr(c, "source_query", "") or "").upper()
+                    in main_groups), None)
+        if rec is None or "repeating" in (getattr(fr, "kind", "") or "").lower():
+            new_children.append(fr)
+            continue
+        r_bot = float(rec.y or 0) + float(rec.height or 0)
+        below = [c for c in kids if c is not rec
+                 and float(getattr(c, "y", 0) or 0) >= r_bot - 0.02]
+        below_f = [f for f in (getattr(fr, "fields", None) or [])
+                   if float(getattr(f, "y", 0) or 0) >= r_bot - 0.02]
+        unlinked = False
+        for c in below:
+            for rf in _rep_frames(c):
+                q = group_owner.get((getattr(rf, "source_query", "") or "").upper())
+                if q is not None and not _query_linked_under(q, main, group_owner):
+                    unlinked = True
+        if not unlinked:
+            new_children.append(fr)
+            continue
+        keep = _copy.copy(fr)
+        keep.children = [c for c in kids if c not in below]
+        keep.fields = [f for f in (fr.fields or []) if f not in below_f]
+        keep.height = max(0.05, r_bot - float(fr.y or 0))
+        new_children.append(keep)
+        regions = []
+        statics_c, statics_f = [], []
+
+        def _flush():
+            if not (statics_c or statics_f):
+                return
+            ys = ([float(c.y or 0) for c in statics_c]
+                  + [float(f.y or 0) for f in statics_f])
+            bs = ([float(c.y or 0) + float(c.height or 0) for c in statics_c]
+                  + [float(f.y or 0) + float(f.height or 0) for f in statics_f])
+            blk = _copy.copy(fr)
+            blk.name = f"{fr.name}_after{len(regions)}"
+            blk.children, blk.fields = list(statics_c), list(statics_f)
+            blk.y, blk.height = min(ys), max(bs) - min(ys)
+            blk.border_width, blk.border_pattern = 0.0, ""
+            blk.background_color = ""
+            regions.append(("static", blk))
+            statics_c.clear()
+            statics_f.clear()
+
+        items_sorted = sorted(
+            [("c", c) for c in below] + [("f", f) for f in below_f],
+            key=lambda t: float(getattr(t[1], "y", 0) or 0))
+        for kind_, obj in items_sorted:
+            reps = _rep_frames(obj) if kind_ == "c" else []
+            q = None
+            if len(reps) == 1:
+                q = group_owner.get((getattr(reps[0], "source_query", "") or "").upper())
+            if q is not None and not _query_linked_under(q, main, group_owner):
+                _flush()
+                regions.append(("list", obj, q, reps[0]))
+            elif kind_ == "c":
+                statics_c.append(obj)
+            else:
+                statics_f.append(obj)
+        _flush()
+        after.append((fr, r_bot, regions))
+    if after:
+        # Top-level frames declared BELOW the split frame print once too,
+        # after it (a report-end totals frame).
+        fr0, _rb, regions = after[-1]
+        f_bot = float(fr0.y or 0) + float(fr0.height or 0)
+        for c in list(new_children):
+            if (float(getattr(c, "y", 0) or 0) < f_bot - 0.02
+                    or getattr(c, "in_margin", False)
+                    or "repeating" in (getattr(c, "kind", "") or "").lower()):
+                continue
+            reps = _rep_frames(c)
+            if any((getattr(rf, "source_query", "") or "").upper()
+                   in main_groups for rf in reps):
+                continue
+            q = (group_owner.get((getattr(reps[0], "source_query", "") or "")
+                                 .upper()) if len(reps) == 1 else None)
+            new_children.remove(c)
+            if q is not None and not _query_linked_under(q, main, group_owner):
+                regions.append(("list", c, q, reps[0]))
+            elif not reps:
+                regions.append(("static", c))
+            else:
+                new_children.append(c)
+    return new_children, after
+
+
+def _emit_after_regions(items, after, report, body_w, top, cover_title_lines):
+    """Emit ``_split_once_after_content`` regions below the record region,
+    in declared order with their declared gaps. A list becomes a Tablix
+    over its own dataset (static header + detail + static footer rows); a
+    static block becomes a Rectangle. Returns the total height used."""
+    import copy as _copy
+    cursor = top
+    n = [0]
+    for fr, r_bot, regions in after:
+        prev_bot = r_bot
+        for reg in regions:
+            g = reg[1]
+            gy = float(getattr(g, "y", 0) or 0)
+            gh = float(getattr(g, "height", 0) or 0)
+            cursor += max(0.0, gy - prev_bot)
+            prev_bot = max(prev_bot, gy + gh)
+            n[0] += 1
+            if reg[0] == "static":
+                rect = ET.Element(_q("Rectangle"))
+                rect.set("Name", f"Rect_After_{n[0]}")
+                inner = _sub(rect, "ReportItems")
+                cnt = [0]
+                by = _emit_frame_rect(inner, g, 0.0, gy, body_w, report,
+                                      cover_title_lines, f"Aft{n[0]}_", cnt)
+                h = max(gh, float(by or 0))
+                if not len(inner):
+                    continue
+                _sub(rect, "KeepTogether", "true")
+                _sub(rect, "Top", f"{cursor:.4f}in")
+                _sub(rect, "Left", "0in")
+                _sub(rect, "Height", f"{h:.4f}in")
+                _sub(rect, "Width", f"{body_w}in")
+                _sub(_sub(_sub(rect, "Style"), "Border"), "Style", "None")
+                items.append(rect)
+                cursor += h
+                continue
+            _kind, grp, q, rep = reg
+            ry = float(rep.y or 0)
+            rb = ry + float(rep.height or 0)
+            gb = gy + gh
+            parts = []
+            hdr = _copy.copy(grp) if grp is not rep else None
+            if hdr is not None:
+                hdr.children = [c for c in (grp.children or [])
+                                if c is not rep
+                                and float(c.y or 0) + float(c.height or 0)
+                                <= ry + 0.02]
+                hdr.fields = [f for f in (grp.fields or [])
+                              if float(f.y or 0) < ry - 0.02]
+                hdr.height = max(0.01, ry - gy)
+                ftr = _copy.copy(grp)
+                ftr.children = [c for c in (grp.children or [])
+                                if c is not rep and float(c.y or 0) >= rb - 0.02]
+                ftr.fields = [f for f in (grp.fields or [])
+                              if float(f.y or 0) >= rb - 0.02]
+                ftr.y, ftr.height = rb, max(0.01, gb - rb)
+                if hdr.children or hdr.fields:
+                    parts.append(("hdr", hdr))
+            parts.append(("det", rep))
+            if hdr is not None and (ftr.children or ftr.fields):
+                parts.append(("ftr", ftr))
+            tab = ET.Element(_q("Tablix"))
+            tab.set("Name", f"Tablix_After_{n[0]}")
+            tb = _sub(tab, "TablixBody")
+            _sub(_sub(_sub(tb, "TablixColumns"), "TablixColumn"),
+                 "Width", f"{body_w}in")
+            rows = _sub(tb, "TablixRows")
+            members = []
+            prev = report.__dict__.get("_scope_query_override")
+            report._scope_query_override = q
+            total_h = 0.0
+            try:
+                for role, part in parts:
+                    row = _sub(rows, "TablixRow")
+                    rect = _sub(_sub(_sub(_sub(row, "TablixCells"),
+                                          "TablixCell"), "CellContents"),
+                                "Rectangle")
+                    rect.set("Name", f"Rect_After_{n[0]}_{role}")
+                    inner = _sub(rect, "ReportItems")
+                    cnt = [0]
+                    py = float(part.y or 0)
+                    by = _emit_frame_rect(inner, part, 0.0, py, body_w, report,
+                                          cover_title_lines,
+                                          f"Aft{n[0]}{role}_", cnt)
+                    h = max(float(part.height or 0), float(by or 0), 0.05)
+                    if not len(inner):
+                        rect.remove(inner)
+                    _sub(_sub(_sub(rect, "Style"), "Border"), "Style", "None")
+                    _sub(row, "Height", f"{h:.4f}in")
+                    total_h += h
+                    members.append(role)
+            finally:
+                if prev is None:
+                    report.__dict__.pop("_scope_query_override", None)
+                else:
+                    report._scope_query_override = prev
+            _sub(_sub(_sub(tab, "TablixColumnHierarchy"), "TablixMembers"),
+                 "TablixMember")
+            rm = _sub(_sub(tab, "TablixRowHierarchy"), "TablixMembers")
+            for role in members:
+                m = _sub(rm, "TablixMember")
+                if role == "det":
+                    _sub(m, "Group").set("Name", f"Details_After_{n[0]}")
+                else:
+                    _sub(m, "KeepWithGroup",
+                         "After" if role == "hdr" else "Before")
+                    if role == "hdr":
+                        _sub(m, "RepeatOnNewPage", "true")
+            _sub(tab, "DataSetName", _safe(q.name))
+            _sub(tab, "Top", f"{cursor:.4f}in")
+            _sub(tab, "Left", "0in")
+            _sub(tab, "Height", f"{total_h:.4f}in")
+            _sub(tab, "Width", f"{body_w}in")
+            _sub(tab, "Style")
+            items.append(tab)
+            cursor += total_h
+    return cursor - top
+
+
 def _build_per_record_body(report, main, suppress_empty_cover=False):
     """Build a Body that renders ONE PAGE PER RECORD of the main dataset.
 
@@ -23040,6 +23302,15 @@ def _build_per_record_body(report, main, suppress_empty_cover=False):
     # per record). Frames that PAINT (border/fill) stay: an empty bordered
     # box is a real write-in/signature box.
     frame_children = [c for c in frame_children if not _frame_is_inert(c)]
+    # Content below the record's own repeating frame that prints ONCE after
+    # all records (unlinked lists + their totals) leaves the record cell.
+    _after_regions = []
+    if main is not None:
+        try:
+            frame_children, _after_regions = _split_once_after_content(
+                report, main, frame_children)
+        except Exception:  # noqa: BLE001 -- keep the record path intact
+            _after_regions = []
     # Split off any REPORT-WIDE summary TRAILER frame (a totals frame with no
     # repeating descendant, e.g. a report-end status count-table frame).
     # It must print ONCE at the report end via a static Tablix trailer row, NOT on
@@ -23426,8 +23697,11 @@ def _build_per_record_body(report, main, suppress_empty_cover=False):
     # Rectangle (which caused the blank-page overflow — see above).
     # When NO cover: PageBreak=Between fires between rows only, so the
     # first cert renders right at the top of page 1 (no blank page 1).
-    pb = _sub(det_group, "PageBreak")
-    _sub(pb, "BreakLocation", "Start" if cover is not None else "Between")
+    # Records followed by once-printed lists are a LIST on the page, not
+    # one document per sheet: no break between them.
+    if not _after_regions:
+        pb = _sub(det_group, "PageBreak")
+        _sub(pb, "BreakLocation", "Start" if cover is not None else "Between")
 
     # ---- Report-wide SUMMARY TRAILER row -------------------------------------
     # A static 2nd Tablix row that renders ONCE after the last record (the totals
@@ -23482,6 +23756,13 @@ def _build_per_record_body(report, main, suppress_empty_cover=False):
     _sub(tablix, "Style")
 
     items.append(tablix)
+
+    _after_h = 0.0
+    if _after_regions:
+        _after_h = _emit_after_regions(
+            items, _after_regions, report, BODY_W,
+            tablix_top + rect_h + _trailer_h, _cover_title_lines)
+        _trailer_h += _after_h
 
     # ---- SECTION PRINT ORDER: the trailer section's OWN records ----------
     # A record-bearing <section name="trailer"> prints ALL of its records

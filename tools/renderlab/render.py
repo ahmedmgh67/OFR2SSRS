@@ -61,8 +61,20 @@ NS = "{http://schemas.microsoft.com/sqlserver/reporting/2008/01/reportdefinition
 RD = "{http://schemas.microsoft.com/SQLServer/reporting/reportdesigner}"
 
 
+def engine_host_available() -> bool:
+    """The engine runs through Windows PowerShell on the .NET Framework.
+    Without PowerShell (macOS, Linux) it cannot start, however complete
+    the DLL folder is."""
+    import shutil
+    return bool(shutil.which("powershell"))
+
+
 def lib_ready() -> bool:
-    return (LIB / "Microsoft.ReportViewer.WinForms.dll").exists()
+    """True when this machine can render: the DLLs are fetched AND the
+    host can run them. A Mac that built a Windows wheel has the DLLs but
+    no PowerShell -- it is not ready."""
+    return (engine_host_available()
+            and (LIB / "Microsoft.ReportViewer.WinForms.dll").exists())
 
 
 def _sample_value(col: str, typ: str, idx: int):

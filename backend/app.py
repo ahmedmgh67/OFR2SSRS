@@ -1104,12 +1104,17 @@ def api_render_preview():
     preview_pages = render_to_pdf = None
     try:
         from rdl_preview import preview_pages, render_to_pdf
-        from render import lib_ready
-        if not lib_ready():
-            _autofetch_render_engine()
-        if not lib_ready():
-            local_err = ("the render engine's DLLs could not be fetched "
-                         "(machine cannot reach nuget.org)")
+        from render import lib_ready, engine_host_available
+        if not engine_host_available():
+            local_err = ("Microsoft's report engine runs only on Windows "
+                         "(it needs PowerShell and the .NET Framework), so "
+                         "it cannot run on this machine")
+        else:
+            if not lib_ready():
+                _autofetch_render_engine()
+            if not lib_ready():
+                local_err = ("the render engine's DLLs could not be fetched "
+                             "(machine cannot reach nuget.org)")
     except Exception as e:  # noqa: BLE001 - renderlab is an optional extra
         local_err = f"render engine unavailable: {e}"
 
@@ -1318,8 +1323,8 @@ def api_batch():
             tools = str(HERE.parent / "tools" / "renderlab")
             if tools not in sys.path:
                 sys.path.insert(0, tools)
-            from render import lib_ready
-            if not lib_ready():
+            from render import lib_ready, engine_host_available
+            if engine_host_available() and not lib_ready():
                 _autofetch_render_engine()
         except Exception:  # noqa: BLE001 - batch_convert reports it
             pass

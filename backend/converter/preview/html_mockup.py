@@ -4913,7 +4913,10 @@ def _render_generic_document_page(report, idx, page_num, total_pages,
             width = px(max(0.4, _bh))
             rot_css = ("transform-origin:0 0;transform:translateY(" + px(_bh)
                        + ") rotate(-90deg);")
-        align = {"start": "left", "end": "right", "centre": "center"}.get(e["align"], e["align"])
+        align = ({"start": "right", "end": "left", "centre": "center"}
+                 if _ACTIVE_RTL[0] else
+                 {"start": "left", "end": "right", "centre": "center"}
+                 ).get(e["align"], e["align"])
         if align not in ("left", "right", "center"):
             align = "left"
         # white text on dark panels
@@ -5918,6 +5921,22 @@ def _maybe_trailing_totals(report, html):
         return html
 
 
+_ACTIVE_RTL = [False]
+
+
+def _rtl_text_runs(report, html):
+    """An Arabic/Hebrew report reads right-to-left (see the generator's
+    _report_is_rtl). The preview keeps its VISUAL layout -- Oracle's
+    coordinates are already visual -- and lets every text run take its
+    direction from its own first strong character, so Arabic text and
+    punctuation order correctly without mirroring tables or boxes."""
+    if not _ACTIVE_RTL[0] or not html:
+        return html
+    css = ("<style>.o2s-rtl div,.o2s-rtl span,.o2s-rtl td,.o2s-rtl th,"
+           ".o2s-rtl p{unicode-bidi:plaintext}</style>")
+    return css + '<div class="o2s-rtl" dir="auto">' + html + "</div>"
+
+
 def render_mockup(report, mode="frontend"):
     """Public entry point. Returns a multi-page HTML string.
 
@@ -5937,6 +5956,11 @@ def render_mockup(report, mode="frontend"):
     # reach them through this module-level slot rather than threading the
     # report through every token resolver.
     _ACTIVE_DECLS = _declarations_for(report)
+    try:
+        from ..generators.rdl import _report_is_rtl
+        _ACTIVE_RTL[0] = bool(_report_is_rtl(report))
+    except Exception:  # noqa: BLE001
+        _ACTIVE_RTL[0] = False
     try:
         _ACTIVE_TITLE_FONT = _title_font_css(report)
     except Exception:
@@ -6007,7 +6031,8 @@ def render_mockup(report, mode="frontend"):
         # LAST: every sheet spliced in above (chart lead-in, totals
         # trailer) carries its own width — normalise them so the preview
         # reads as one document's pages, not several documents.
-        return _uniform_page_widths(_clip_pct_cells(_result))
+        return _rtl_text_runs(report,
+                              _uniform_page_widths(_clip_pct_cells(_result)))
     finally:
         _ACTIVE_MODE = prev
         _ACTIVE_TITLE_FONT = prev_font

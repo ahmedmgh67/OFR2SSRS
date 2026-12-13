@@ -1303,6 +1303,97 @@ def _q_safe(s: str) -> str:
     return (s or "").replace('"', '""')
 
 
+# ---------------------------------------------------------------------------
+# Right-to-left (Arabic / Hebrew) layouts
+# ---------------------------------------------------------------------------
+# Oracle Reports takes an object's text direction from the run-time language
+# (NLS_LANG -- the exports' own HTML templates carry `dir=&Direction`), and
+# its justify="start"/"end" are LOGICAL: in a right-to-left run "start" is the
+# RIGHT edge. Exports carry no explicit direction, so an RTL report is
+# recognised by what it declares: an Arabic/Hebrew code page, or labels whose
+# text is predominantly Arabic/Hebrew. Coordinates are already VISUAL in the
+# export (x from the left as the designer saw it), so the layout is never
+# mirrored -- only text direction and logical alignment change.
+_RTL_ACTIVE = [False]
+_RTL_CODEPAGES = ("windows-1256", "iso-8859-6", "windows-1255", "iso-8859-8",
+                  "iso-8859-8-i", "cp1256", "cp1255", "x-mac-arabic",
+                  "x-mac-hebrew")
+_RTL_CHAR = re.compile(
+    "[֐-׿؀-ۿ܀-ݏݐ-ݿࢠ-ࣿ"
+    "יִ-﷿ﹰ-﻿]")
+_LTR_CHAR = re.compile("[A-Za-zÀ-ɏͰ-ϿЀ-ӿ]")
+
+
+def _first_strong_is_rtl(text):
+    """True / False by the first strongly-directional character, None when
+    the text has none (digits, punctuation, empty)."""
+    for ch in text or "":
+        if _RTL_CHAR.match(ch):
+            return True
+        if _LTR_CHAR.match(ch):
+            return False
+    return None
+
+
+def _report_is_rtl(report) -> bool:
+    raw = (getattr(report, "raw_xml", "") or "")[:300]
+    m = re.search(r'encoding\s*=\s*["\']([^"\']+)', raw)
+    if m and m.group(1).strip().lower() in _RTL_CODEPAGES:
+        return True
+    rtl = ltr = 0
+
+    def walk(node):
+        nonlocal rtl, ltr
+        for f in (getattr(node, "fields", None) or []):
+            if (getattr(f, "kind", "") or "") != "text":
+                continue
+            d = _first_strong_is_rtl(getattr(f, "text", "") or "")
+            if d is True:
+                rtl += 1
+            elif d is False:
+                ltr += 1
+        for c in (getattr(node, "children", None) or []):
+            walk(c)
+    for s in (getattr(report, "layout", None) or []):
+        walk(s)
+    for p in (getattr(report, "parameters", None) or []):
+        d = _first_strong_is_rtl(getattr(p, "label", "") or "")
+        if d is True:
+            rtl += 1
+        elif d is False:
+            ltr += 1
+    return rtl > 0 and rtl >= ltr
+
+
+def _logical_align(align: str) -> str:
+    """Oracle's logical start/end resolved for the active direction."""
+    a = (align or "").strip().lower()
+    if _RTL_ACTIVE[0]:
+        if a == "start":
+            return "right"
+        if a == "end":
+            return "left"
+    return a
+
+
+def _apply_rtl_direction(root) -> int:
+    """Every textbox of an RTL report reads right-to-left: Style/Direction
+    RTL, so bidi runs order correctly and SSRS's General alignment puts text
+    at the right edge. Numbers and dates are unaffected (digits keep their
+    own left-to-right run)."""
+    n = 0
+    for tb in root.iter(_q("Textbox")):
+        st = tb.find(_q("Style"))
+        if st is None:
+            st = _sub(tb, "Style")
+        d = st.find(_q("Direction"))
+        if d is None:
+            d = _sub(st, "Direction")
+        d.text = "RTL"
+        n += 1
+    return n
+
+
 def _ssrs_text_align(align: str):
     """Map an Oracle field alignment to an SSRS <TextAlign>, or None when the
     field has no EXPLICIT alignment. None lets SSRS use 'General' (numbers/dates
@@ -1310,7 +1401,7 @@ def _ssrs_text_align(align: str):
     override when the report author explicitly chose start/end/center. Dropping
     an explicit alignment is a real 1:1 miss -- e.g. a CENTERED header would
     otherwise render left under General."""
-    a = (align or "").strip().lower()
+    a = _logical_align(align)
     if a in ("end", "right"):
         return "Right"
     if a in ("center", "centre", "middle"):
@@ -6157,7 +6248,7 @@ def _build_tablix(report: ParsedReport, main: DataQuery) -> ET.Element:
         header_bg = _hdr_frame_bg
 
     def _ssrs_justify(j):
-        j = (j or "").strip().lower()
+        j = _logical_align(j)
         if j in ("center", "centre"):
             return "Center"
         if j in ("right", "end", "flushright"):
@@ -23431,7 +23522,7 @@ def _build_per_record_body(report, main, suppress_empty_cover=False):
         fs = getattr(f, "font_size", 0) or 10
         fam = (getattr(f, "font_family", "") or "").strip() or None
         fcolor = _text_color(getattr(f, "color", ""))
-        align = _declared_align(f) or "left"
+        align = _logical_align(_declared_align(f) or "left")
         text_align = {
             "left": "Left", "center": "Center", "centre": "Center",
             "right": "Right", "start": "Left", "end": "Right",
@@ -32895,6 +32986,10 @@ def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
         target_db = "oracle"
     # Fresh unresolvable-token audit for THIS build (see blank_token_findings).
     _reset_blank_token_findings(report)
+    try:
+        _RTL_ACTIVE[0] = _report_is_rtl(report)
+    except Exception:  # noqa: BLE001 -- direction detection never sinks a build
+        _RTL_ACTIVE[0] = False
     root = _build_report_root(report, target_db=target_db)
     _ensure_layout_images_emitted(root, report)
     # DECLARED page-scoped print rules: a body object marked
@@ -33079,6 +33174,8 @@ def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
     # its box, so its suppressed world does not print empty sheets.
     _collapse_conditional_body_blocks(root)
     _nest_items_into_enclosing_rectangles(root)
+    if _RTL_ACTIVE[0]:
+        _apply_rtl_direction(root)
     # Datasets nothing references would still execute their SQL on every
     # render — prune them (after every net, so late-added refs are respected).
     _prune_dead_datasets(root)

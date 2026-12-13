@@ -542,65 +542,159 @@ _ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*:=\s*(.*)$", re.DOTALL)
 _IFBLOCK_RE = re.compile(r"(?is)^\s*IF\b(.*)\bEND\s+IF\s*$")
 
 
-def _return_oracle_expr(body: str) -> Optional[str]:
-    """Reduce the (comment-free) body to ONE Oracle return expression. Handles a
-    direct RETURN, an IF/ELSIF/ELSE whose branches RETURN (-> nested CASE), and
-    LOCAL variables assigned either by a plain ``:=`` or by an IF block (each
-    folded into a CASE and substituted into the return, transitively). Returns
-    None if not reducible (loops / cursors / multi-output)."""
-    stmts = _split_top_level(body.strip())
-    subs: Dict[str, str] = {}
-    ret_expr: Optional[str] = None
+_POISON = object()
+_IDENT_RE = re.compile(r"(?<![\w:.])\b([A-Za-z_]\w*)\b")
+_SELECT_TARGETS_RE = re.compile(r"(?is)\bINTO\s+(.*?)\s+FROM\b")
 
-    def _branch_single_local(branches) -> Optional[str]:
-        names = set()
-        parts = [st for _c, st in branches["cond"]]
-        if branches["else"]:
-            parts.append(branches["else"])
-        for st in parts:
-            for ss in _split_top_level(st):
-                am = _ASSIGN_RE.match(ss)
-                if am and not am.group(1).startswith(":"):
-                    names.add(am.group(1).upper())
-        return next(iter(names)) if len(names) == 1 else None
+
+def _assigned_names(text: str) -> set:
+    """Every local a statement list could assign: ``v :=`` targets and
+    ``SELECT .. INTO v`` targets (binds excluded)."""
+    names = {m.group(1).upper()
+             for m in re.finditer(r"(?<![\w:])([A-Za-z_]\w*)\s*:=", text)}
+    for m in _SELECT_TARGETS_RE.finditer(text):
+        for t in _split_top_list(m.group(1)):
+            t = t.strip()
+            if re.match(r"^[A-Za-z_]\w*$", t):
+                names.add(t.upper())
+    return names
+
+
+def _return_oracle_expr(body: str,
+                        initial: Optional[Dict[str, str]] = None
+                        ) -> Optional[str]:
+    """Reduce the (comment-free) body to ONE Oracle return expression.
+
+    Statements are followed IN ORDER: a local's value is whatever was last
+    assigned to it (``v := e``, or an IF/ELSIF/ELSE that assigns it -> a CASE
+    whose untouched branches keep the PRIOR value), and ``RETURN e`` reads
+    the values current at that point. A guarded early ``RETURN`` (an IF
+    whose branches return) wraps whatever the rest of the body returns.
+
+    Anything that assigns a local in a way this reducer cannot follow (a
+    nested IF, a table SELECT .. INTO, an OUT parameter of a procedure call)
+    leaves the local UNRESOLVED -- the bare name survives into the
+    expression, so the VB/SQL translators decline instead of shipping a
+    value computed from the wrong branch. Returns None if no RETURN is
+    reachable."""
+    stmts = _split_top_level(body.strip())
+    # ``initial``: declared initializers (``n number := 0``).
+    env: Dict[str, object] = {k.upper(): v for k, v in (initial or {}).items()
+                              if v is not None}
+    guards: List[tuple] = []  # (cond, ret) early returns, in order
+
+    def sub(e: str) -> str:
+        def _r(m):
+            v = env.get(m.group(1).upper())
+            if v is None or v is _POISON:
+                return m.group(0)
+            return "(" + v + ")"
+        parts = re.split(r"('(?:''|[^'])*')", e)
+        for i in range(0, len(parts), 2):
+            parts[i] = _IDENT_RE.sub(_r, parts[i])
+        return "".join(parts)
+
+    def poison(names) -> None:
+        for n in names:
+            env[n.upper()] = _POISON
+
+    def finish(ret: str) -> str:
+        out = ret
+        for c, r in reversed(guards):
+            out = f"CASE WHEN ({c}) THEN ({r}) ELSE ({out}) END"
+        return out
+
+    def branch_values(stmts_str: Optional[str]):
+        """{VAR: expr} after running a flat branch on top of env, or None
+        when the branch holds anything but plain local assignments."""
+        if stmts_str is None:
+            return {}
+        if re.search(r"(?i)\bIF\b|\bRETURN\b", stmts_str):
+            return None
+        local_env: Dict[str, str] = {}
+        for ss in _split_statements(stmts_str):
+            if re.match(r"(?is)^\s*(NULL|SRW\.\w+.*)$", ss):
+                continue
+            if re.match(r"(?is)^\s*:", ss):
+                continue  # placeholder side effect -- not a local
+            am = _ASSIGN_RE.match(ss)
+            if not am:
+                return None
+            val = am.group(2).strip()
+            # earlier assignments in the same branch are visible
+            for k, v in local_env.items():
+                val = _sub_outside_strings(
+                    val, rf"(?<![\w:.])\b{re.escape(k)}\b", "(" + v + ")")
+            local_env[am.group(1).upper()] = sub(val)
+        return local_env
 
     for s in stmts:
         ifm = _IFBLOCK_RE.match(s)
-        if not ifm:
-            rm = _RETURN_RE.match(s)
-            if rm:
-                ret_expr = _strip_outer_parens(rm.group(1).strip().rstrip(";").strip())
+        if ifm:
+            branches = _parse_if(ifm.group(1))
+            inner_texts = ([st for _c, st in branches["cond"]]
+                           + ([branches["else"]] if branches["else"] is not None
+                              else [])) if branches else []
+            if branches is None or any(
+                    re.search(r"(?i)\bIF\b", t or "") for t in inner_texts):
+                poison(_assigned_names(s))
+                if re.search(r"(?i)\bRETURN\b", s):
+                    return None
                 continue
-            am = _ASSIGN_RE.match(s)
-            if am and not am.group(1).startswith(":"):
-                subs.setdefault(am.group(1).upper(), am.group(2).strip())
+            rets = [(c, _ret_of(st)) for c, st in branches["cond"]]
+            has_ret = [r is not None for _c, r in rets]
+            else_ret = (_ret_of(branches["else"])
+                        if branches["else"] is not None else None)
+            if any(has_ret) or else_ret is not None:
+                if not all(has_ret):
+                    return None  # some branches return, others fall through
+                conds = [(sub(c), sub(r)) for c, r in rets]
+                if else_ret is not None:
+                    return finish(_build_case(conds, sub(else_ret)))
+                guards.extend(conds)
+                continue
+            vals = [branch_values(st) for _c, st in branches["cond"]]
+            else_vals = branch_values(branches["else"])
+            if any(v is None for v in vals) or else_vals is None:
+                poison(_assigned_names(s))
+                continue
+            names = set().union(*vals, else_vals)
+            new_env = {}
+            for n in names:
+                prior = env.get(n)
+                if prior is _POISON:
+                    new_env[n] = _POISON
+                    continue
+                prior_s = prior if prior is not None else "NULL"
+                pairs = [(sub(c), bv.get(n, prior_s))
+                         for (c, _st), bv in zip(branches["cond"], vals)]
+                new_env[n] = _build_case(pairs, else_vals.get(n, prior_s))
+            env.update(new_env)
             continue
-        branches = _parse_if(ifm.group(1))
-        if branches is None:
+        rm = _RETURN_RE.match(s)
+        if rm:
+            ret = _strip_outer_parens(rm.group(1).strip().rstrip(";").strip())
+            return finish(sub(ret))
+        if re.match(r"(?is)^\s*(NULL|SRW\.\w+.*)$", s):
             continue
-        rets = [(c, _ret_of(st)) for c, st in branches["cond"]]
-        else_ret = _ret_of(branches["else"]) if branches["else"] is not None else None
-        if rets and all(r is not None for _, r in rets):
-            ret_expr = _build_case(rets, else_ret if else_ret is not None else "NULL")
+        am = _ASSIGN_RE.match(s)
+        if am:
+            env[am.group(1).upper()] = sub(am.group(2).strip())
             continue
-        var = _branch_single_local(branches)
-        if var:
-            rets2 = [(c, _assign_of(st, var)) for c, st in branches["cond"]]
-            else2 = _assign_of(branches["else"], var) if branches["else"] is not None else None
-            if all(r is not None for _, r in rets2):
-                subs.setdefault(var, _build_case(rets2, else2 if else2 is not None else "NULL"))
-
-    if ret_expr is None:
-        return None
-    for _ in range(5):  # substitute locals into the return, transitively
-        nxt = ret_expr
-        for var, val in subs.items():
-            nxt = re.sub(rf"(?<![\w:])\b{re.escape(var)}\b(?!\w)",
-                         "(" + val + ")", nxt, flags=re.IGNORECASE)
-        if nxt == ret_expr:
-            break
-        ret_expr = nxt
-    return ret_expr
+        if re.match(r"(?is)^\s*:[A-Za-z_]\w*\s*:=", s):
+            continue  # placeholder side effect -- not a local
+        # Unrecognised statement (table SELECT .. INTO in VB mode, a
+        # procedure call that may fill OUT parameters): every local it names
+        # becomes unknown.
+        poison(_assigned_names(s))
+        for m in _IDENT_RE.finditer(_sql_code_only(s)):
+            if m.group(1).upper() in env:
+                env[m.group(1).upper()] = _POISON
+        if re.match(r"(?is)^\s*[A-Za-z_][\w.$#]*\s*\(", s):
+            # a procedure call: OUT args are bare identifiers
+            for m in _IDENT_RE.finditer(_sql_code_only(s)):
+                env[m.group(1).upper()] = _POISON
+    return None
 
 
 def _parse_if(text: str):
@@ -682,7 +776,12 @@ def _strip_outer_parens(s: str) -> str:
                     ok = False
                     break
         if ok:
-            s = s[1:-1].strip()
+            inner = s[1:-1].strip()
+            # ``(SELECT ...)`` is a scalar subquery -- its parentheses are
+            # syntax, not grouping.
+            if re.match(r"(?i)^SELECT\b", inner):
+                break
+            s = inner
         else:
             break
     return s
@@ -800,9 +899,11 @@ def translate_formula_to_vb(plsql_body: str,
     if not plsql_body or not plsql_body.strip():
         return {"expr": None, "ok": False, "notes": ["empty body"], "unresolved": []}
 
-    src = _strip_comments(plsql_body)
-    body = _body_between_begin_end(src)
-    oracle_expr = _return_oracle_expr(body)
+    # Nested BEGIN/EXCEPTION/END blocks are inlined and FROM-DUAL selects
+    # become assignments; table lookups stay as-is (VB cannot query a
+    # database -- formula_to_sql handles those).
+    body, _locals, _defaults = _prepared_body(plsql_body, sql_mode=False)
+    oracle_expr = _return_oracle_expr(body, _locals)
     if not oracle_expr:
         return {"expr": None, "ok": False,
                 "notes": ["return logic not reducible (loops/cursors/multi-output)"],
@@ -1218,3 +1319,470 @@ def cursor_formula_to_subquery(body: str, outer_cols, param_names
     agg = (f"MAX({expr}) KEEP (DENSE_RANK FIRST ORDER BY {order})"
            if order else f"MAX({expr})")
     return f"(SELECT {agg}\n   FROM {rest2})"
+
+
+# ---------------------------------------------------------------------------
+# Block flattening + SELECT ... INTO normalisation
+# ---------------------------------------------------------------------------
+# Real Oracle Reports formulas wrap every lookup in its own guarded block:
+#
+#     begin
+#        begin
+#           select x into v from t where ...;
+#        exception when no_data_found then v := 'A';
+#        end;
+#        return v;
+#     end;
+#
+# ``_body_between_begin_end`` cut at the FIRST ``EXCEPTION`` it saw, which
+# for that shape threw away the RETURN, so the formula was "not reducible"
+# and fell back to the DS_REPORT_FORMULAS stub. The flattener below walks
+# BEGIN / EXCEPTION / END (and CASE ... END, END IF, END LOOP) properly,
+# inlines every nested block's statements, drops the handlers, and records
+# the simple ``v := <expr>`` defaults a NO_DATA_FOUND / OTHERS handler
+# assigns, so the SQL path can keep them (NVL).
+
+_BLOCK_TOKEN_RE = re.compile(
+    r"'(?:''|[^'])*'"
+    r"|\bEND\s+(?:IF|LOOP|CASE)\b"
+    r"|\bBEGIN\b|\bEXCEPTION\b|\bCASE\b|\bEND\b",
+    re.IGNORECASE,
+)
+
+_DECL_SKIP = {"CURSOR", "TYPE", "PRAGMA", "SUBTYPE", "FUNCTION",
+              "PROCEDURE"}
+
+
+def _declared_locals(src: str) -> Dict[str, Optional[str]]:
+    """``{LOCAL_UPPER: default_expr_or_None}`` for the declaration section of
+    a FUNCTION ... IS|AS <decls> BEGIN wrapper (empty for anonymous bodies)."""
+    m = re.search(r"\bBEGIN\b", src, re.IGNORECASE)
+    if not m:
+        return {}
+    head = src[:m.start()]
+    hm = re.search(r"(?is)\bRETURN\b\s+[\w.%]+(?:\s*\([^)]*\))?\s*\b(?:IS|AS)\b",
+                   head)
+    if not hm:
+        hm = re.search(r"(?is)\b(?:IS|AS|DECLARE)\b", head)
+        if not hm:
+            return {}
+    decls = head[hm.end():]
+    out: Dict[str, Optional[str]] = {}
+    for d in _split_statements(decls):
+        dm = re.match(r"(?is)^\s*([A-Za-z_]\w*)\s+(.*)$", d)
+        if not dm or dm.group(1).upper() in _DECL_SKIP:
+            continue
+        default = None
+        am = re.search(r"(?is)(?::=|\bDEFAULT\b)\s*(.*)$", dm.group(2))
+        if am:
+            default = am.group(1).strip()
+        out[dm.group(1).upper()] = default
+    return out
+
+
+def _handler_defaults(handler: str) -> Dict[str, str]:
+    """``v := expr`` assignments made by a NO_DATA_FOUND / OTHERS handler
+    whose statements are ONLY assignments (plus NULL / SRW.MESSAGE noise)."""
+    out: Dict[str, str] = {}
+    for wm in re.finditer(r"(?is)\bWHEN\b(.*?)\bTHEN\b(.*?)(?=\bWHEN\b|$)",
+                          handler):
+        names = {n.strip().upper().split(".")[-1]
+                 for n in re.split(r"(?i)\bOR\b", wm.group(1))}
+        if not names & {"NO_DATA_FOUND", "OTHERS"}:
+            continue
+        assigns: Dict[str, str] = {}
+        for st in _split_statements(wm.group(2)):
+            if re.match(r"(?is)^\s*(NULL|SRW\.MESSAGE\b.*)$", st):
+                continue
+            am = _ASSIGN_RE.match(st)
+            if not am:
+                assigns = {}
+                break
+            val = am.group(2).strip()
+            if val.upper() != "NULL":  # NVL(v, NULL) is a no-op
+                assigns[am.group(1).upper()] = val
+        out.update(assigns)
+    return out
+
+
+def _flatten_blocks(src: str):
+    """Return ``(flat_statements, handler_defaults)`` for a comment-free
+    formula source. Nested anonymous blocks are inlined, every EXCEPTION
+    section is removed. Falls back to the whole string when there is no
+    BEGIN."""
+    m = re.search(r"\bBEGIN\b", src, re.IGNORECASE)
+    if not m:
+        return src.strip(), {}
+    out: List[str] = []
+    defaults: Dict[str, str] = {}
+    # stack frames: ["block", in_handler, handler_start, out_index] | ["case"]
+    stack: List[list] = [["block", False, 0, 0]]
+    pos = m.end()
+
+    def _emitting() -> bool:
+        return not any(fr[0] == "block" and fr[1] for fr in stack)
+
+    for tm in _BLOCK_TOKEN_RE.finditer(src, pos):
+        tok = tm.group().upper()
+        if tok.startswith("'"):
+            continue
+        if _emitting():
+            out.append(src[pos:tm.start()])
+        pos = tm.end()
+        if tok.startswith("END") and tok != "END":
+            if re.match(r"(?i)END\s+CASE", tok) and stack and \
+                    stack[-1][0] == "case":
+                stack.pop()
+            if _emitting():
+                out.append(tm.group())
+            continue
+        if tok == "CASE":
+            stack.append(["case"])
+            if _emitting():
+                out.append(tm.group())
+            continue
+        if tok == "BEGIN":
+            stack.append(["block", False, 0, len(out)])
+            continue
+        if tok == "EXCEPTION":
+            for fr in reversed(stack):
+                if fr[0] == "block":
+                    if not fr[1]:
+                        fr[1], fr[2] = True, tm.end()
+                    break
+            continue
+        # plain END
+        if stack and stack[-1][0] == "case":
+            stack.pop()
+            if _emitting():
+                out.append(tm.group())
+            continue
+        fr = stack.pop() if stack else None
+        # swallow an optional label and the terminating ';'
+        lm = re.match(r"\s*(?:[A-Za-z_]\w*)?\s*;?", src[pos:])
+        if lm:
+            pos += lm.end()
+        if not stack:
+            break
+        if _emitting():
+            out.append(";")
+            if fr and fr[1]:
+                # A NO_DATA_FOUND / OTHERS handler that just assigns a
+                # fallback to a variable THIS block selects INTO keeps that
+                # fallback: ``v := NVL(v, fallback)`` right after the block.
+                targets = _assigned_names("".join(out[fr[3]:]))
+                for var, dflt in _handler_defaults(
+                        src[fr[2]:tm.start()]).items():
+                    if var in targets:
+                        defaults[var] = dflt
+                        out.append(f"\n{var} := NVL({var}, {dflt});")
+    else:
+        if _emitting():
+            out.append(src[pos:])
+    return "".join(out).strip(), defaults
+
+
+def _split_top_list(s: str) -> List[str]:
+    """Split on top-level commas (parens + string literals respected)."""
+    out, buf, depth, i = [], [], 0, 0
+    while i < len(s):
+        c = s[i]
+        if c == "'":
+            j = i + 1
+            while j < len(s):
+                if s[j] == "'":
+                    if j + 1 < len(s) and s[j + 1] == "'":
+                        j += 2
+                        continue
+                    break
+                j += 1
+            buf.append(s[i:j + 1])
+            i = j + 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        if c == "," and depth == 0:
+            out.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(c)
+        i += 1
+    out.append("".join(buf).strip())
+    return out
+
+
+_SELECT_INTO_RE = re.compile(
+    r"(?is)^\s*SELECT\s+(.*?)\s+INTO\s+(.*?)\s+FROM\s+(.*)$")
+_STMT_START_RE = re.compile(r"(?is)(^|;|\bTHEN\b|\bELSE\b)(\s*)(?=SELECT\b)")
+_AGG_FN_RE = re.compile(r"(?i)\b(SUM|COUNT|AVG|MIN|MAX|LISTAGG|STDDEV|VARIANCE)\s*\(")
+
+
+def _select_into_parts(stmt: str):
+    """``(exprs, targets, from_rest)`` for a ``SELECT .. INTO .. FROM ..``
+    statement, or None."""
+    m = _SELECT_INTO_RE.match(stmt)
+    if not m:
+        return None
+    exprs = _split_top_list(m.group(1))
+    targets = [t.strip() for t in _split_top_list(m.group(2))]
+    if len(exprs) != len(targets) or not all(
+            re.match(r"^:?[A-Za-z_]\w*$", t) for t in targets):
+        return None
+    return exprs, targets, m.group(3).strip().rstrip(";").strip()
+
+
+def _lookup_subquery(expr: str, from_rest: str) -> Optional[str]:
+    """Scalar subquery reproducing ``SELECT expr INTO v FROM from_rest``.
+    A non-aggregate lookup is pinned to one row (``ROWNUM = 1``, as
+    SELECT INTO yields at most one); an aggregate select already returns
+    exactly one row. Declines GROUP BY / UNION / ORDER BY shapes."""
+    if re.search(r"(?i)\b(GROUP\s+BY|UNION|INTERSECT|MINUS|ORDER\s+BY|"
+                 r"CONNECT\s+BY|FOR\s+UPDATE)\b", from_rest):
+        return None
+    if _AGG_FN_RE.search(expr):
+        return f"(SELECT {expr} FROM {from_rest})"
+    wm = re.search(r"(?i)\bWHERE\b", from_rest)
+    if wm:
+        cond = from_rest[wm.end():].strip()
+        return (f"(SELECT {expr} FROM {from_rest[:wm.start()].strip()} "
+                f"WHERE ({cond}) AND ROWNUM = 1)")
+    return f"(SELECT {expr} FROM {from_rest} WHERE ROWNUM = 1)"
+
+
+def _normalize_select_into(body: str, sql_mode: bool,
+                           defaults: Optional[Dict[str, str]] = None) -> str:
+    """Rewrite every ``SELECT e1[, e2] INTO v1[, v2] FROM ...;`` statement
+    into plain ``v := ...;`` assignments.
+
+    ``FROM DUAL`` selects are pure computation (``v := e``) in both modes.
+    Table lookups become ``v := (SELECT e FROM ... AND ROWNUM = 1)`` only in
+    ``sql_mode``; otherwise they are left untouched, so the VB translator
+    sees an unassigned local and declines (VB cannot query a database)."""
+    defaults = defaults or {}
+    stmts = []
+    for s in _split_statements(body):
+        stmts.append(s)
+    out: List[str] = []
+    for s in stmts:
+        out.append(_rewrite_select_stmt(s, sql_mode, defaults))
+    return ";\n".join(out) + (";" if out else "")
+
+
+def _rewrite_select_stmt(stmt: str, sql_mode: bool,
+                         defaults: Dict[str, str]) -> str:
+    # A statement may carry a prefix (``IF c THEN select ...``): rewrite the
+    # SELECT at the last statement-start boundary.
+    starts = list(_STMT_START_RE.finditer(stmt))
+    if not starts:
+        return stmt
+    st = starts[-1]
+    prefix, core = stmt[:st.end()], stmt[st.end():]
+    parts = _select_into_parts(core)
+    if parts is None:
+        return stmt
+    exprs, targets, rest = parts
+    is_dual = rest.strip().upper() == "DUAL"
+    if not is_dual and not sql_mode:
+        return stmt
+    assigns = []
+    for e, t in zip(exprs, targets):
+        if is_dual:
+            val = e
+        else:
+            val = _lookup_subquery(e, rest)
+            if val is None:
+                return stmt
+        assigns.append(f"{t} := {val}")
+    return prefix + ";\n".join(assigns)
+
+
+def _prepared_body(plsql_body: str, sql_mode: bool):
+    """(reducible statement text, declared locals, handler defaults)."""
+    src = _strip_comments(plsql_body or "")
+    locals_ = _declared_locals(src)
+    flat, defaults = _flatten_blocks(src)
+    return _normalize_select_into(flat, sql_mode, defaults), locals_, defaults
+
+
+# ---------------------------------------------------------------------------
+# PL/SQL formula -> Oracle SQL scalar expression
+# ---------------------------------------------------------------------------
+_SQL_DECLINE_RE = re.compile(
+    r"(?i)\b(LOOP|WHILE|CURSOR|FETCH|OPEN|EXECUTE\s+IMMEDIATE|RAISE)\b")
+
+
+def _has_procedure_call(body: str) -> bool:
+    """A bare procedure-call statement (``pkg.load(:x);``) fills package
+    state or OUT parameters SQL cannot see. SRW.* calls are report-engine
+    noise and are ignored."""
+    for s in _split_statements(body):
+        for part in re.split(r"(?i)\bTHEN\b|\bELSE\b", s):
+            p = part.strip()
+            if not p or re.match(r"(?i)^SRW\.", p):
+                continue
+            if re.match(r"(?is)^(?:END\s+IF|NULL)$", p):
+                continue
+            if re.match(r"(?is)^[A-Za-z_][\w.$#]*\s*(\(.*\))?$", p) and \
+                    not re.match(r"(?i)^(RETURN|NULL|END|ELSIF|IF)\b", p):
+                return True
+    return False
+
+
+def formula_to_sql(plsql_body: str,
+                   outer_cols=None,
+                   param_names=None,
+                   outer_alias: str = "O",
+                   row_binds: Optional[Dict[str, str]] = None
+                   ) -> Optional[dict]:
+    """Translate a formula body to ONE Oracle SQL scalar expression.
+
+    The VB path covers pure computation; this path covers what VB cannot:
+    table lookups (``SELECT .. INTO v FROM t WHERE ..`` -> scalar
+    subquery) and calls to database functions (``F_Direccion(:p_x)``).
+
+    Binds are rewritten so the expression can be evaluated as a select-list
+    item: a bind naming an ``outer_cols`` column becomes
+    ``<outer_alias>.col`` (correlated to the owning query's current row); a
+    bind naming a report parameter stays a bind (spelled as declared). Any
+    other bind (another formula, a summary, a local), any surviving local
+    variable, or any procedure-call statement -> None, so nothing that
+    cannot run is ever emitted.
+
+    Returns ``{"sql": expr, "row_dependent": bool, "uses_db": bool}``.
+    """
+    if not plsql_body or not plsql_body.strip():
+        return None
+    body, locals_, _defaults = _prepared_body(plsql_body, sql_mode=True)
+    if _SQL_DECLINE_RE.search(_sql_code_only(body)) or \
+            re.search(r"(?i)\bCURSOR\b", _strip_comments(plsql_body)):
+        return None
+    if _has_procedure_call(body):
+        return None
+    expr = _return_oracle_expr(body, locals_)
+    if not expr:
+        return None
+    return _finish_sql(expr, locals_, outer_cols, param_names, outer_alias,
+                       row_binds)
+
+
+def _finish_sql(expr, locals_, outer_cols, param_names, outer_alias,
+                row_binds=None):
+    """Validate + bind-rewrite a reduced Oracle expression for use as a
+    select-list item (see ``formula_to_sql``). ``row_binds`` maps a bind
+    name (e.g. an Oracle <summary> over a linked child query) to a SQL
+    expression already correlated to ``outer_alias``'s current row."""
+    rb = {k.upper(): v for k, v in (row_binds or {}).items() if v}
+    code = _sql_code_only(expr)
+    for var in locals_:
+        if re.search(rf"(?<![\w:.])\b{re.escape(var)}\b(?![\w(])", code,
+                     re.IGNORECASE):
+            return None
+    if re.search(r"(?i)\b(TRUE|FALSE)\b", code):
+        return None
+    ocols = {c.upper(): c for c in (outer_cols or []) if c}
+    pnames = {p.upper(): p for p in (param_names or []) if p}
+    bad: List[str] = []
+    row_dep = [False]
+
+    def _bind(mm):
+        nm = mm.group(1)
+        if nm.upper() in ocols:
+            row_dep[0] = True
+            return f"{outer_alias}.{ocols[nm.upper()]}"
+        if nm.upper() in pnames:
+            return ":" + pnames[nm.upper()]
+        if nm.upper() in rb:
+            row_dep[0] = True
+            return "(" + rb[nm.upper()] + ")"
+        bad.append(nm)
+        return mm.group(0)
+
+    sql = _sub_outside_strings(expr, r"(?<![\w:]):([A-Za-z_]\w*)", _bind)
+    if bad:
+        return None
+    uses_db = bool(re.search(r"(?i)\bSELECT\b", _sql_code_only(sql)))
+    return {"sql": sql, "row_dependent": row_dep[0], "uses_db": uses_db}
+
+
+def _sql_code_only(s: str) -> str:
+    """``s`` with string literals blanked (so a word inside quotes never
+    reads as code)."""
+    return re.sub(r"'(?:''|[^'])*'", "''", s)
+
+
+def _sub_outside_strings(s: str, pattern: str, repl) -> str:
+    """``re.sub`` applied only to the parts of ``s`` outside string
+    literals."""
+    parts = re.split(r"('(?:''|[^'])*')", s)
+    rx = re.compile(pattern, re.IGNORECASE)
+    for i in range(0, len(parts), 2):
+        parts[i] = rx.sub(repl, parts[i])
+    return "".join(parts)
+
+
+def placeholder_return_body(plsql_body: str, placeholder: str,
+                            sql_mode: bool = False) -> Optional[str]:
+    """A synthetic ``... RETURN <value>`` body computing the value a formula
+    assigns to the placeholder column ``:placeholder`` (``:X := e`` or
+    ``SELECT .. INTO .., :X``) as a side effect.
+
+    The formula's statements up to the LAST top-level assignment are kept
+    (so locals hold the values they had at that point) and the assignment
+    becomes the RETURN. Declines (None) when the placeholder is also
+    assigned inside an IF (its value would depend on a branch this cut
+    does not see) or not assigned at top level at all."""
+    if not plsql_body or not placeholder:
+        return None
+    body, _l, _d = _prepared_body(plsql_body, sql_mode=sql_mode)
+    stmts = _split_top_level(body)
+    rx = re.compile(rf"(?is)^\s*:{re.escape(placeholder)}\s*:=\s*(.*)$")
+    hit = None
+    for i, st in enumerate(stmts):
+        if _IFBLOCK_RE.match(st):
+            if re.search(rf"(?i):{re.escape(placeholder)}\s*:=", st) or \
+                    re.search(rf"(?is)\bINTO\b[^;]*:{re.escape(placeholder)}\b", st):
+                return None
+            continue
+        if rx.match(st):
+            hit = i
+    if hit is None:
+        return None
+    val = rx.match(stmts[hit]).group(1).strip()
+    return ";\n".join(stmts[:hit] + [f"RETURN {val}"]) + ";"
+
+
+def placeholder_to_sql(plsql_body: str, placeholder: str, outer_cols=None,
+                       param_names=None, outer_alias: str = "O",
+                       row_binds: Optional[Dict[str, str]] = None
+                       ) -> Optional[dict]:
+    """``formula_to_sql`` for a placeholder a formula fills as a side
+    effect (see ``placeholder_return_body``)."""
+    src = _strip_comments(plsql_body or "")
+    if re.search(r"(?i)\bCURSOR\b", src):
+        return None
+    synth = placeholder_return_body(plsql_body, placeholder, sql_mode=True)
+    if not synth:
+        return None
+    if _SQL_DECLINE_RE.search(_sql_code_only(synth)) or \
+            _has_procedure_call(synth):
+        return None
+    expr = _return_oracle_expr(synth, _declared_locals(src))
+    if not expr:
+        return None
+    return _finish_sql(expr, _declared_locals(src), outer_cols, param_names,
+                       outer_alias, row_binds)
+
+
+def placeholder_oracle_expr(plsql_body: str, placeholder: str
+                            ) -> Optional[str]:
+    """The Oracle expression (pure computation, VB-translatable shape) a
+    formula assigns to placeholder ``:placeholder``, with locals resolved;
+    None when not recoverable. Table lookups are NOT folded in (VB cannot
+    query a database) -- ``placeholder_to_sql`` covers those."""
+    synth = placeholder_return_body(plsql_body, placeholder, sql_mode=False)
+    if not synth:
+        return None
+    return _return_oracle_expr(
+        synth, _declared_locals(_strip_comments(plsql_body or "")))

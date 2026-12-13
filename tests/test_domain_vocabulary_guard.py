@@ -247,6 +247,10 @@ _allow("backend/converter/translators/plsql_formula.py",
        ("AND", "OR", "NOT", "IS", "NULL", "LIKE", "BETWEEN", "IN", "MOD",
         "CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE"),
        "PL/SQL operator + control keywords - fixed by the PL/SQL language.")
+_allow("backend/converter/translators/plsql_formula.py",
+       ("CURSOR", "TYPE", "PRAGMA", "SUBTYPE", "FUNCTION", "PROCEDURE"),
+       "PL/SQL declaration-section keywords (not local variables) - fixed by "
+       "the PL/SQL language.")
 _allow(_SUB,
        ("END", "NULL", "FROM", "DESC", "ASC", "DISTINCT"),
        "SQL keywords - fixed by the SQL language.")

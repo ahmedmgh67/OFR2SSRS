@@ -3882,6 +3882,22 @@ def _build_formula_dataset(report: ParsedReport,
             return e[1:].upper() in _param_aliases
         return e.upper() in _DUAL_PSEUDO
 
+    # Names a VB textbox expression can really read: parameters and real
+    # query columns (never another formula/placeholder/summary, and never
+    # the column itself).
+    _vb_known = {(getattr(p, "name", "") or "").upper()
+                 for p in (getattr(report, "parameters", None) or [])}
+    for _qq in (getattr(report, "queries", None) or []):
+        for _it in (getattr(_qq, "items", None) or []):
+            if getattr(_it, "name", ""):
+                _vb_known.add(_it.name.upper())
+    _vb_known -= {c.upper() for c in cols}
+
+    def _strict_ref(nm):
+        if nm.upper() not in _vb_known:
+            raise ValueError(nm)
+        return f"Fields!{nm}.Value"
+
     select_items: List[str] = []
     manifest_lines: List[str] = []
     auto_translated = 0
@@ -3911,6 +3927,22 @@ def _build_formula_dataset(report: ParsedReport,
                 f"   * {col_safe}: AUTO-TRANSLATED from trivial "
                 f"RETURN -> ``{expr}``. No manual work needed."
             )
+            auto_translated += 1
+            continue
+        _vb_tr = None
+        if body:
+            try:
+                _vb_tr = translate_formula_to_vb(body, _strict_ref)
+            except Exception:  # noqa: BLE001
+                _vb_tr = None
+        if _vb_tr and _vb_tr.get("ok"):
+            select_items.append(f"NULL AS {col_safe}")
+            _how = ("a call into the report's custom code (translated "
+                    "PL/SQL program unit)" if "Code." in (_vb_tr.get("expr") or "")
+                    else "a VB expression")
+            manifest_lines.append(
+                f"   * {col_safe}: computed in the report itself by {_how}. "
+                f"No manual work needed; this column is not used for display.")
             auto_translated += 1
             continue
         select_items.append(f"NULL AS {col_safe}")
@@ -31844,6 +31876,28 @@ def _ensure_nested_break_code(root) -> None:
         else _NDBREAK_CODE
 
 
+def _ensure_local_plsql_code(root) -> None:
+    """Append the VB translation of each report-local PL/SQL subprogram an
+    expression calls as ``Code.X(...)``. APPENDS to the single <Code>."""
+    try:
+        from ..translators.plsql_package import active, code_for_calls
+        lib = active()
+        if lib is None or lib.is_empty():
+            return
+        texts = [el.text for el in root.iter()
+                 if el.text and "Code." in el.text and el.tag != _q("Code")]
+        src = code_for_calls(lib, texts)
+    except Exception:  # noqa: BLE001 -- custom code never sinks a build
+        return
+    if not src:
+        return
+    code = root.find(_q("Code"))
+    if code is None:
+        code = _sub(root, "Code")
+    have = code.text or ""
+    code.text = (have.rstrip() + "\n\n" + src) if have.strip() else src
+
+
 _SUMLOOKUP_CODE = (
     "Public Function SumLookup(ByVal items As Object()) As Decimal\n"
     "  If items Is Nothing Then Return CDec(0)\n"
@@ -32990,6 +33044,13 @@ def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
         _RTL_ACTIVE[0] = _report_is_rtl(report)
     except Exception:  # noqa: BLE001 -- direction detection never sinks a build
         _RTL_ACTIVE[0] = False
+    # Report-local PL/SQL (packages / program-unit functions) the formula
+    # translators may call as Code.X(...) or inline into SQL.
+    try:
+        from ..translators.plsql_package import activate, library_for_report
+        activate(library_for_report(report))
+    except Exception:  # noqa: BLE001
+        pass
     root = _build_report_root(report, target_db=target_db)
     _ensure_layout_images_emitted(root, report)
     # DECLARED page-scoped print rules: a body object marked
@@ -33089,6 +33150,9 @@ def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
     # AFTER the subtotal pass, which owns the same element and only writes
     # into it while it is still empty.
     _ensure_nested_break_code(root)
+    # Report-local PL/SQL translated to VB: append every function an
+    # expression calls (plus its callees and the Oracle-semantics runtime).
+    _ensure_local_plsql_code(root)
     # Fidelity: Oracle lets a glyph OVERFLOW its declared box, SSRS CLIPS it, so
     # any single-line textbox declared shorter than the font's own line box
     # prints with its descenders sliced. Give every such box a full line box --

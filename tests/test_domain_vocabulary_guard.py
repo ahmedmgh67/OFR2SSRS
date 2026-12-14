@@ -205,6 +205,7 @@ _XML = "backend/converter/parsers/oracle_xml.py"
 _MOCKUP = "backend/converter/preview/html_mockup.py"
 _BURST = "backend/converter/bursting.py"
 _SUB = "backend/converter/subreports.py"
+_PKG = "backend/converter/translators/plsql_package.py"
 
 # --- SSRS / RDL specification ---------------------------------------------
 _allow(_RDL,
@@ -426,6 +427,48 @@ RESIDUAL_BUDGET = 10
 # ---------------------------------------------------------------------------
 # The gate
 # ---------------------------------------------------------------------------
+
+
+# --- PL/SQL language vocabulary (report-local package translator) --------
+_allow(_PKG,
+       ('NUMBER', 'INTEGER', 'INT', 'PLS_INTEGER', 'BINARY_INTEGER', 'NATURAL', 'NATURALN', 'POSITIVE', 'POSITIVEN', 'SIGNTYPE', 'SIMPLE_INTEGER', 'FLOAT', 'REAL', 'DECIMAL', 'DEC', 'NUMERIC', 'DOUBLE', 'BINARY_DOUBLE', 'BINARY_FLOAT', 'SMALLINT'),
+       'PL/SQL numeric datatype names - fixed by the PL/SQL language.')
+_allow(_PKG,
+       ('INTEGER', 'INT', 'PLS_INTEGER', 'BINARY_INTEGER', 'NATURAL', 'NATURALN', 'POSITIVE', 'POSITIVEN', 'SIGNTYPE', 'SIMPLE_INTEGER', 'SMALLINT'),
+       'PL/SQL integer datatype names (scale 0) - fixed by the PL/SQL language.')
+_allow(_PKG,
+       ('VARCHAR2', 'VARCHAR', 'CHAR', 'NCHAR', 'NVARCHAR2', 'LONG', 'CLOB', 'NCLOB', 'STRING', 'CHARACTER', 'ROWID', 'UROWID'),
+       'PL/SQL character datatype names - fixed by the PL/SQL language.')
+_allow(_PKG,
+       ('END', 'ELSIF', 'ELSE', 'EXCEPTION', 'WHEN'),
+       'PL/SQL keywords that end a statement list - fixed by the PL/SQL grammar.')
+_allow(_PKG,
+       ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'OPEN', 'FETCH', 'CLOSE', 'EXECUTE', 'LOCK', 'SET', 'WITH', 'FORALL', 'PIPE'),
+       'SQL / PL/SQL statement keywords that touch the database - fixed by the language.')
+_allow(_PKG,
+       ('NVL', 'NVL2', 'COALESCE', 'DECODE', 'NULLIF', 'SUBSTR', 'SUBSTRB', 'INSTR', 'INSTRB', 'LENGTH', 'LENGTHB', 'UPPER', 'LOWER', 'INITCAP', 'LTRIM', 'RTRIM', 'REPLACE', 'TRANSLATE', 'LPAD', 'RPAD', 'CONCAT', 'CHR', 'ASCII', 'ROUND', 'TRUNC', 'FLOOR', 'CEIL', 'ABS', 'SIGN', 'SQRT', 'POWER', 'MOD', 'EXP', 'LN', 'LOG', 'GREATEST', 'LEAST', 'TO_CHAR', 'TO_NCHAR', 'TO_NUMBER', 'TO_DATE', 'TO_TIMESTAMP', 'ADD_MONTHS', 'LAST_DAY', 'MONTHS_BETWEEN'),
+       'Oracle built-in SQL/PL/SQL function names mapped to the VB runtime - fixed by Oracle.')
+_allow(_PKG,
+       ('TO_CHAR', 'TO_NCHAR', 'TO_NUMBER', 'TO_DATE', 'TO_TIMESTAMP'),
+       'Oracle conversion built-ins whose trailing NLS argument is ignored - fixed by Oracle.')
+_allow(_PKG,
+       ('ZERO_DIVIDE', 'VALUE_ERROR', 'INVALID_NUMBER'),
+       'Oracle predefined exception names - fixed by PL/SQL (STANDARD package).')
+_allow(_PKG,
+       ('NO_DATA_FOUND', 'TOO_MANY_ROWS', 'DUP_VAL_ON_INDEX', 'CURSOR_ALREADY_OPEN', 'INVALID_CURSOR', 'LOGIN_DENIED', 'NOT_LOGGED_ON', 'TIMEOUT_ON_RESOURCE', 'STORAGE_ERROR', 'PROGRAM_ERROR', 'ROWTYPE_MISMATCH', 'SYS_INVALID_ROWID'),
+       'Oracle predefined exception names raised only by SQL - fixed by PL/SQL (STANDARD package).')
+_allow(_PKG,
+       ('SELECT', 'EXISTS', 'PRIOR', 'SQL'),
+       'SQL keywords that cannot start a PL/SQL scalar expression - fixed by the grammar.')
+_allow(_PKG,
+       ('NUMBER', 'DECIMAL', 'DEC', 'NUMERIC'),
+       'Oracle exact-numeric type names that take a (precision, scale) - fixed by the language.')
+_allow(_PKG,
+       ('BOTH', 'LEADING', 'TRAILING'),
+       'TRIM() trim-specification keywords - fixed by the SQL grammar.')
+_allow(_PKG,
+       ('SYSDATE', 'SYSTIMESTAMP', 'CURRENT_DATE', 'LOCALTIMESTAMP', 'CURRENT_TIMESTAMP'),
+       'Oracle date/time pseudo-columns - fixed by Oracle SQL.')
 
 def test_no_unjustified_domain_vocabulary_roster():
     """Every uppercase-identifier roster in the converter package is either

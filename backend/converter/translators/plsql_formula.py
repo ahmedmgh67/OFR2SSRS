@@ -310,7 +310,10 @@ class _Parser:
             if self._peek() == ("op", "=") and \
                     self.i + 1 < len(self.toks) and self.toks[self.i + 1] == ("op", ">"):
                 self.i += 2  # consume '=' '>'
-                return self._or()
+                # Keep the name (tagged) for report-local subprograms, whose
+                # VB translation takes VB named arguments; _func strips it
+                # for everything else.
+                return _NAMED_TAG + v + _NAMED_TAG + self._or()
             self.i = save  # not a named arg -> reparse as a normal expression
         return self._or()
 
@@ -336,6 +339,26 @@ class _Parser:
     # -- function translation --
     def _func(self, name: str, args: List[str]) -> str:
         n = name.upper()
+        lib = _local_lib()
+        if lib is not None:
+            vbname = lib.vb_callable(n)
+            if vbname is not None:
+                sp = lib.subprogram_for(n)
+                out = []
+                for x in args:
+                    if x.startswith(_NAMED_TAG):
+                        _e, pn, val = x.split(_NAMED_TAG, 2)
+                        p = next((pp for pp in sp.params
+                                  if pp.name.upper() == pn.upper()), None)
+                        if p is None:
+                            self.unresolved.append(name)
+                            return f"{name}()"
+                        out.append(f"{lib.param_vb(sp, p)}:={val}")
+                    else:
+                        out.append(x)
+                return f"Code.{vbname}({', '.join(out)})"
+        args = [x.split(_NAMED_TAG, 2)[2] if x.startswith(_NAMED_TAG) else x
+                for x in args]
         a = args
 
         def need(k):
@@ -440,6 +463,18 @@ class _Parser:
         # placeholder rather than ship a broken expression.
         self.unresolved.append(name)
         return f"{name}({', '.join(a)})"
+
+
+_NAMED_TAG = "\x02"
+
+
+def _local_lib():
+    """The report-local PL/SQL library of the conversion in progress."""
+    try:
+        from .plsql_package import active
+        return active()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _oracle_fmt_to_net(vb_str_literal: str) -> str:
@@ -1674,6 +1709,14 @@ def _finish_sql(expr, locals_, outer_cols, param_names, outer_alias,
     name (e.g. an Oracle <summary> over a linked child query) to a SQL
     expression already correlated to ``outer_alias``'s current row."""
     rb = {k.upper(): v for k, v in (row_binds or {}).items() if v}
+    # Report-local functions do not exist in the database: inline them
+    # (or give up -- never emit a call the database cannot resolve).
+    lib = _local_lib()
+    if lib is not None and not lib.is_empty():
+        from .plsql_package import inline_sql_calls
+        expr = inline_sql_calls(expr, lib)
+        if expr is None:
+            return None
     code = _sql_code_only(expr)
     for var in locals_:
         if re.search(rf"(?<![\w:.])\b{re.escape(var)}\b(?![\w(])", code,

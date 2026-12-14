@@ -596,6 +596,15 @@ def convert(xml_bytes: bytes, target_db: str = "oracle",
     if images:
         _merge_user_images(parsed, images)
 
+    # Report-local PL/SQL packages / functions: parsed and translated once,
+    # then visible to every formula translation (VB: Code.X(...), SQL:
+    # inlined) for the rest of this conversion.
+    try:
+        from .translators.plsql_package import activate, library_for_report
+        activate(library_for_report(parsed))
+    except Exception:  # noqa: BLE001
+        pass
+
     # CURSOR FORMULAS -> REAL COLUMNS: a single-fetch CF_ cursor keyed on
     # current-row binds translates to a scalar correlated subquery appended
     # to its owning query (wrapped as SELECT O.*, (...) AS CF_X FROM (orig)

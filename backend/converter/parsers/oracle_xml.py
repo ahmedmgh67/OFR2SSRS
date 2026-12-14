@@ -2379,6 +2379,15 @@ def parse_oracle_xml(xml_bytes: bytes) -> ParsedReport:
     xml_bytes, _enc_note = _repair_misdeclared_encoding(xml_bytes)
     if _enc_note:
         warnings.append(_enc_note)
+    # Arabic written in WINDOWS-1256 but declared/read as a Latin code page
+    # ('ÝÞØ' for 'فقط'): repair it before anything reads a string.
+    try:
+        from ..text_repair import repair_xml_bytes
+        xml_bytes, _ar_note = repair_xml_bytes(xml_bytes)
+        if _ar_note:
+            warnings.append(_ar_note)
+    except Exception:  # noqa: BLE001 -- a repair never sinks the parse
+        pass
     raw_xml = _decode(xml_bytes)
     # Keep the FULL source: a .jsp web source carries the chart as a
     # <rw:graph> OUTSIDE the <report> block we unwrap below, so the chart

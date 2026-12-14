@@ -4914,7 +4914,7 @@ def _render_generic_document_page(report, idx, page_num, total_pages,
             rot_css = ("transform-origin:0 0;transform:translateY(" + px(_bh)
                        + ") rotate(-90deg);")
         align = ({"start": "right", "end": "left", "centre": "center"}
-                 if _ACTIVE_RTL[0] else
+                 if _DEFAULT_RTL[0] else
                  {"start": "left", "end": "right", "centre": "center"}
                  ).get(e["align"], e["align"])
         if align not in ("left", "right", "center"):
@@ -5921,7 +5921,8 @@ def _maybe_trailing_totals(report, html):
         return html
 
 
-_ACTIVE_RTL = [False]
+_ACTIVE_RTL = [False]      # any right-to-left content (RTL or bilingual)
+_DEFAULT_RTL = [False]     # the report's predominant direction
 
 
 def _rtl_text_runs(report, html):
@@ -5957,10 +5958,14 @@ def render_mockup(report, mode="frontend"):
     # report through every token resolver.
     _ACTIVE_DECLS = _declarations_for(report)
     try:
+        from ..bidi import prepare as _bidi_prepare, report_has_rtl
+        _bidi_prepare(report)
+        _ACTIVE_RTL[0] = bool(report_has_rtl(report))
         from ..generators.rdl import _report_is_rtl
-        _ACTIVE_RTL[0] = bool(_report_is_rtl(report))
+        _DEFAULT_RTL[0] = bool(_report_is_rtl(report))
     except Exception:  # noqa: BLE001
         _ACTIVE_RTL[0] = False
+        _DEFAULT_RTL[0] = False
     try:
         _ACTIVE_TITLE_FONT = _title_font_css(report)
     except Exception:

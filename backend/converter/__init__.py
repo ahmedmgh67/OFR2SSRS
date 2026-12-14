@@ -596,6 +596,15 @@ def convert(xml_bytes: bytes, target_db: str = "oracle",
     if images:
         _merge_user_images(parsed, images)
 
+    # Bilingual / RTL layouts: per-object direction, logical start/end
+    # resolved per object, caption/field pairs put in reading order. Before
+    # the RDL and the preview read the geometry.
+    try:
+        from .bidi import prepare as _bidi_prepare
+        _bidi_prepare(parsed)
+    except Exception:  # noqa: BLE001
+        pass
+
     # Report-local PL/SQL packages / functions: parsed and translated once,
     # then visible to every formula translation (VB: Code.X(...), SQL:
     # inlined) for the rest of this conversion.

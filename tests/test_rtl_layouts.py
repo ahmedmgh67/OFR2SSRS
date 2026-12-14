@@ -33,7 +33,12 @@ def _textboxes(rdl):
 def test_arabic_report_textboxes_read_right_to_left():
     tbs = _textboxes(_rdl(I18N / "I18N_ARABIC.xml"))
     assert tbs
-    assert all(tb.findtext(f"{NS}Style/{NS}Direction") == "RTL" for tb in tbs)
+    # every textbox states a direction; Arabic text and data values default
+    # to RTL, a caption that starts in English keeps LTR (per object)
+    dirs = {tb.get("Name"): tb.findtext(f"{NS}Style/{NS}Direction") for tb in tbs}
+    assert all(d in ("RTL", "LTR", '=Code.O2S_TextDir(Me.Value, "RTL")')
+               for d in dirs.values()), dirs
+    assert sum(d == "RTL" for d in dirs.values()) >= len(dirs) // 2
 
 
 @pytest.mark.parametrize("name", ["I18N_GREEK.xml", "I18N_CYRILLIC.xml",

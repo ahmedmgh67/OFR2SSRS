@@ -1336,6 +1336,12 @@ def _first_strong_is_rtl(text):
 
 
 def _report_is_rtl(report) -> bool:
+    """The report's PREDOMINANT direction (see converter.bidi)."""
+    try:
+        from ..bidi import report_default_rtl
+        return report_default_rtl(report)
+    except Exception:  # noqa: BLE001
+        pass
     raw = (getattr(report, "raw_xml", "") or "")[:300]
     m = re.search(r'encoding\s*=\s*["\']([^"\']+)', raw)
     if m and m.group(1).strip().lower() in _RTL_CODEPAGES:
@@ -1376,21 +1382,58 @@ def _logical_align(align: str) -> str:
     return a
 
 
-def _apply_rtl_direction(root) -> int:
-    """Every textbox of an RTL report reads right-to-left: Style/Direction
-    RTL, so bidi runs order correctly and SSRS's General alignment puts text
-    at the right edge. Numbers and dates are unaffected (digits keep their
-    own left-to-right run)."""
+_BIDI_ACTIVE = [False]
+
+
+def _apply_field_directions(root) -> int:
+    """Bilingual / RTL reports: every textbox reads in ITS OWN direction.
+
+    * static text -> the direction of its first strong letter;
+    * a single data value -> decided at run time from the value itself
+      (``Code.O2S_TextDir(Me.Value, <report default>)``), so an English
+      name prints LTR and an Arabic one RTL in the same column;
+    * no strong letter (numbers, punctuation) -> the report's predominant
+      direction.
+    Only RTL is ever written for static text in an LTR-default report (LTR
+    is the engine default), so English-only reports are untouched."""
+    from ..bidi import strong_dir, VB_TEXTDIR
+    default = "RTL" if _RTL_ACTIVE[0] else "LTR"
     n = 0
+    uses_helper = False
     for tb in root.iter(_q("Textbox")):
+        vals = [tr.findtext(_q("Value")) or "" for tr in tb.iter(_q("TextRun"))]
+        static = "".join(v for v in vals if not v.startswith("="))
+        exprs = [v for v in vals if v.startswith("=")]
+        # the literal captions inside an expression (="المحطة: " & Fields!X)
+        static += "".join(m.replace('""', '"') for e in exprs
+                          for m in re.findall(r'"((?:""|[^"])*)"', e)
+                          if not re.fullmatch(r"[#0.,;:/ dMyHhmst%-]*", m))
+        d = strong_dir(static)
+        if d is not None:
+            val = "RTL" if d == "rtl" else "LTR"
+        elif len(vals) == 1 and len(exprs) == 1:
+            val = f'=Code.O2S_TextDir(Me.Value, "{default}")'
+            uses_helper = True
+        else:
+            val = default
+        if val == "LTR" and default == "LTR":
+            continue
         st = tb.find(_q("Style"))
         if st is None:
             st = _sub(tb, "Style")
-        d = st.find(_q("Direction"))
-        if d is None:
-            d = _sub(st, "Direction")
-        d.text = "RTL"
+        dl = st.find(_q("Direction"))
+        if dl is None:
+            dl = _sub(st, "Direction")
+        dl.text = val
         n += 1
+    if uses_helper:
+        code = root.find(_q("Code"))
+        if code is None:
+            code = _sub(root, "Code")
+        have = code.text or ""
+        if "Function O2S_TextDir" not in have:
+            code.text = (have.rstrip() + "\n\n" + VB_TEXTDIR) if have.strip() \
+                else VB_TEXTDIR
     return n
 
 
@@ -16189,7 +16232,8 @@ def _build_grouped_card_tablix(report: "ParsedReport", main: "DataQuery") -> ET.
             card_ri, "Tb_SubHdr",
             f'="{id_label}: " & Fields!{_safe(id_field.name)}.Value',
             bold=True, font_size="11pt", bg=SUBHDR_BG, fg=SUBHDR_FG,
-            text_align="Left", vertical_align="Middle",
+            text_align=("Right" if _first_strong_is_rtl(id_label) is True
+                        else "Left"), vertical_align="Middle",
             border_color=SUBHDR_BG, padding="4pt", can_grow=False,
         )
         sub_tb = card_ri[-1]
@@ -16219,27 +16263,34 @@ def _build_grouped_card_tablix(report: "ParsedReport", main: "DataQuery") -> ET.
             # a column happens to be named after, so a source that declares
             # no colour keeps the card's own body ink.
             lbl_fg = _declared_source_color(report, field.name) or INK_SOFT
+            # A right-to-left caption reads first from the RIGHT: it sits
+            # right of its value inside the same column cell, both flush
+            # right (per caption, so a bilingual card mixes freely).
+            _rtl_cap = _first_strong_is_rtl(lbl_text) is True
+            _lbl_x = base_left + (value_w if _rtl_cap else 0.0)
+            _val_x = base_left + (0.0 if _rtl_cap else label_w)
+            _cap_align = "Right" if _rtl_cap else "Left"
             _build_textbox(
                 card_ri, f"Tb_Lbl_{_safe(field.name)}", lbl_text,
                 bold=True, font_size="9pt", bg=SUBHDR_BG, fg=lbl_fg,
-                text_align="Left", vertical_align="Top",
+                text_align=_cap_align, vertical_align="Top",
                 border_color=SUBHDR_BG, padding="2pt", can_grow=True,
             )
             lbl_tb = card_ri[-1]
             _sub(lbl_tb, "Top", f"{y:.2f}in")
-            _sub(lbl_tb, "Left", f"{base_left:.2f}in")
+            _sub(lbl_tb, "Left", f"{_lbl_x:.2f}in")
             _sub(lbl_tb, "Width", f"{label_w:.2f}in")
             _sub(lbl_tb, "Height", f"{pair_h - 0.04:.2f}in")
             _build_textbox(
                 card_ri, f"Tb_Val_{_safe(field.name)}",
                 f"=First(Fields!{_safe(field.name)}.Value)",
                 font_size="9pt", bg=SUBHDR_BG, fg=INK,
-                text_align="Left", vertical_align="Top",
+                text_align=_cap_align, vertical_align="Top",
                 border_color=SUBHDR_BG, padding="2pt", can_grow=True,
             )
             val_tb = card_ri[-1]
             _sub(val_tb, "Top", f"{y:.2f}in")
-            _sub(val_tb, "Left", f"{base_left + label_w:.2f}in")
+            _sub(val_tb, "Left", f"{_val_x:.2f}in")
             _sub(val_tb, "Width", f"{value_w:.2f}in")
             _sub(val_tb, "Height", f"{pair_h - 0.04:.2f}in")
 
@@ -33041,9 +33092,13 @@ def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
     # Fresh unresolvable-token audit for THIS build (see blank_token_findings).
     _reset_blank_token_findings(report)
     try:
+        from ..bidi import prepare as _bidi_prepare, report_has_rtl
+        _bidi_prepare(report)
         _RTL_ACTIVE[0] = _report_is_rtl(report)
+        _BIDI_ACTIVE[0] = report_has_rtl(report)
     except Exception:  # noqa: BLE001 -- direction detection never sinks a build
         _RTL_ACTIVE[0] = False
+        _BIDI_ACTIVE[0] = False
     # Report-local PL/SQL (packages / program-unit functions) the formula
     # translators may call as Code.X(...) or inline into SQL.
     try:
@@ -33238,8 +33293,8 @@ def generate_rdl(report: ParsedReport, target_db: str = "oracle") -> str:
     # its box, so its suppressed world does not print empty sheets.
     _collapse_conditional_body_blocks(root)
     _nest_items_into_enclosing_rectangles(root)
-    if _RTL_ACTIVE[0]:
-        _apply_rtl_direction(root)
+    if _BIDI_ACTIVE[0] or _RTL_ACTIVE[0]:
+        _apply_field_directions(root)
     # Datasets nothing references would still execute their SQL on every
     # render — prune them (after every net, so late-added refs are respected).
     _prune_dead_datasets(root)
